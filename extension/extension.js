@@ -259,15 +259,19 @@ export default class TopMenubarExtension extends Extension {
         rebuild();
         // Pin the menu's right edge to the monitor's right edge (zero gap),
         // whatever inset the boxpointer/theme leaves.
+        btn.menu.actor.add_style_class_name('top-menubar-power-menu');
         const bp = btn.menu._boxPointer;
         if (bp) {
             const pin = () => {
                 if (!btn.menu.isOpen || !bp.has_allocation())
                     return;
                 const mon = Main.layoutManager.findMonitorForActor(btn) ?? Main.layoutManager.primaryMonitor;
-                const [x] = bp.get_transformed_position();
-                const [w] = bp.get_transformed_size();
-                const dx = Math.round(mon.x + mon.width - (x + w));
+                // Measure the visible menu (bp.bin child), not the boxpointer
+                // frame, and use the floor so no wallpaper pixel shows.
+                const target = btn.menu.box ?? bp.bin;
+                const [x] = target.get_transformed_position();
+                const [w] = target.get_transformed_size();
+                const dx = Math.ceil(mon.x + mon.width - (x + w));
                 if (dx !== 0)
                     bp.translation_x += dx;
             };

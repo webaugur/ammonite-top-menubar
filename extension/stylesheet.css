@@ -65,3 +65,13 @@
 
 /* Power flyout: square, sits against the button column. */
 .top-menubar-power-flyout .quick-toggle-menu { border-radius: 0; min-width: 240px; }
+
+/* Power menu: content flush right, items span to the screen edge (Fitts) */
+.top-menubar-power-menu .popup-menu-content,
+.top-menubar-power-menu.popup-menu-content {
+  padding-right: 0; margin-right: 0; border-right-width: 0;
+}
+.top-menubar-power-menu .popup-menu-item {
+  margin-right: 0; border-radius: 0;
+}
+.top-menubar-power-menu .popup-separator-menu-item { margin-right: 0; }
