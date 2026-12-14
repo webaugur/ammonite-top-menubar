@@ -257,6 +257,26 @@ export default class TopMenubarExtension extends Extension {
                 rebuild();
         });
         rebuild();
+        // Pin the menu's right edge to the monitor's right edge (zero gap),
+        // whatever inset the boxpointer/theme leaves.
+        const bp = btn.menu._boxPointer;
+        if (bp) {
+            const pin = () => {
+                if (!btn.menu.isOpen || !bp.has_allocation())
+                    return;
+                const mon = Main.layoutManager.findMonitorForActor(btn) ?? Main.layoutManager.primaryMonitor;
+                const [x] = bp.get_transformed_position();
+                const [w] = bp.get_transformed_size();
+                const dx = Math.round(mon.x + mon.width - (x + w));
+                if (dx !== 0)
+                    bp.translation_x += dx;
+            };
+            bp.connect('notify::allocation', pin);
+            btn.menu.connect('open-state-changed', (m, open) => {
+                if (open)
+                    pin();
+            });
+        }
         Main.panel.addToStatusArea('top-menubar-power', btn,
             Main.panel._rightBox.get_n_children(), 'right');
         this._powerBtn = btn;
