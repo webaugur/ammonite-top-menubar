@@ -24,7 +24,27 @@ function attr(model, index, name, type = null) {
 }
 
 export default class TopMenubarExtension extends Extension {
+    // Login: replace GNOME's zoom-out/zoom-in startup animation (overview or
+    // 0.75 scale) with a plain in-place cross-fade onto the desktop.
+    _enableFadeLogin() {
+        const lm = Main.layoutManager;
+        if (!lm._startingUp)
+            return;
+        lm._startInOverview = false;
+        lm.uiGroup.scale_x = lm.uiGroup.scale_y = 1;
+        lm.uiGroup.opacity = 0;
+        lm._startupAnimationSession = async function () {
+            this.uiGroup.scale_x = this.uiGroup.scale_y = 1;
+            await this.uiGroup.easeAsync({
+                opacity: 255,
+                duration: 400,
+                mode: Clutter.AnimationMode.EASE_IN_OUT_QUAD,
+            }).catch(() => {});
+        };
+    }
+
     enable() {
+        this._enableFadeLogin();
         this._enablePowerButton();
         this._handlers = [];      // [object, id] pairs that belong to the current target
         this._buttons = [];
