@@ -25,12 +25,27 @@ function attr(model, index, name, type = null) {
 
 export default class TopMenubarExtension extends Extension {
     enable() {
+        this._enablePowerButton();
         this._handlers = [];      // [object, id] pairs that belong to the current target
         this._buttons = [];
         this._key = null;
         this._renderId = 0;
         this._box = new St.BoxLayout({style_class: 'top-menubar-box', y_align: Clutter.ActorAlign.FILL});
-        Main.panel._leftBox.insert_child_at_index(this._box, 1);
+        // Append at the end of the left box so Apps/Places stay at the far left.
+        Main.panel._leftBox.add_child(this._box);
+
+        // Interim (until the unified menubar, ammonite#16): style the stock
+        // apps-menu/places-menu buttons like ours and label Places "Favorites".
+        this._adopted = new Map();
+        this._adopt();
+        // Interim: move the clock from the center to the left edge of the right box.
+        const clock = Main.panel.statusArea.dateMenu?.container;
+        if (clock && clock.get_parent() === Main.panel._centerBox) {
+            Main.panel._centerBox.remove_child(clock);
+            Main.panel._rightBox.insert_child_at_index(clock, 0);
+            this._clockMoved = true;
+        }
+        this._extStateId = Main.extensionManager.connect('extension-state-changed', () => this._adopt());
 
         this._nameId = Gio.bus_own_name(Gio.BusType.SESSION, BUS_NAME,
             Gio.BusNameOwnerFlags.NONE, null, null, null);
@@ -39,7 +54,238 @@ export default class TopMenubarExtension extends Extension {
         this._sync();
     }
 
+    _adopt() {
+        const findLabel = actor => {
+            if (actor instanceof St.Label)
+                return actor;
+            for (const c of actor.get_children()) {
+                const l = findLabel(c);
+                if (l)
+                    return l;
+            }
+            return null;
+        };
+        for (const [id, text] of [['apps-menu', null], ['places-menu', 'Favorites']]) {
+            const button = Main.panel.statusArea[id];
+            if (!button || this._adopted.get(id)?.button === button)
+                continue;
+            button.add_style_class_name('top-menubar-adopted');
+            const label = findLabel(button);
+            const entry = {button, label, orig: label?.text};
+            if (label && text)
+                label.text = text;
+            this._adopted.set(id, entry);
+        }
+    }
+
+    _unadopt() {
+        for (const {button, label, orig} of this._adopted?.values() ?? []) {
+            try {
+                button.remove_style_class_name('top-menubar-adopted');
+                if (label && orig !== undefined)
+                    label.text = orig;
+            } catch (e) {}
+        }
+        this._adopted = null;
+    }
+
+
+    // Move the quick settings system buttons (screenshot, settings, lock,
+    // power) out of the top row into a vertical column on the right edge.
+    _enableSysColumn() {
+        const qs = Main.panel.statusArea.quickSettings;
+        const item = qs?._system?._systemItem;
+        const menu = qs?.menu;
+        if (!item || !menu?._grid || this._sysCol)
+            return;
+        const grid = menu._grid;
+        const box = menu.box;
+        this._sysSaved = {
+            sibling: item.get_next_sibling(),
+            xExpand: item.x_expand,
+            yAlign: item.y_align,
+        };
+        grid.remove_child(item);
+        item.child.vertical = true;
+        item.x_expand = false;
+        item.y_align = Clutter.ActorAlign.START;
+        item.add_style_class_name('top-menubar-sys-column');
+
+        const index = box.get_children().indexOf(grid);
+        const row = new St.BoxLayout({style_class: 'top-menubar-qs-row', x_expand: true});
+        box.remove_child(grid);
+        grid.x_expand = true;
+        row.add_child(grid);
+        row.add_child(item);
+        box.insert_child_at_index(row, index);
+        this._sysCol = row;
+        this._enablePowerFlyout(item, menu);
+    }
+
+    // The power submenu normally drops down inside the toggle grid under the
+    // top row. Lift it out of the grid's overlay and fly it out to the left of
+    // the button column, top-aligned with the power button.
+    _enablePowerFlyout(item, menu) {
+        const shut = item.menu;
+        if (!shut?.actor)
+            return;
+        const a = shut.actor;
+        const btn = shut.sourceActor;
+        const saved = {
+            parent: a.get_parent(),
+            constraints: a.get_constraints(),
+            xAlign: a.x_align,
+            yAlign: a.y_align,
+        };
+        a.clear_constraints();
+        saved.parent.remove_child(a);
+        menu.actor.add_child(a);
+        a.x_align = Clutter.ActorAlign.START;
+        a.y_align = Clutter.ActorAlign.START;
+        a.add_style_class_name('top-menubar-power-flyout');
+
+        const place = () => {
+            if (!a.has_allocation() || !item.has_allocation())
+                return;
+            const [px, py] = a.get_parent().get_transformed_position();
+            const ab = a.get_allocation_box();
+            const [cx] = item.get_transformed_position();
+            const [, by] = btn.get_transformed_position();
+            a.translation_x = Math.round(cx - (px + ab.x1 + ab.get_width()));
+            a.translation_y = Math.round(by - (py + ab.y1));
+        };
+        const ids = [
+            [a, a.connect('notify::allocation', place)],
+            [shut, shut.connect('open-state-changed', (m, open) => {
+                if (!open)
+                    return;
+                place();
+                a.set_pivot_point(1, 0);
+                a.scale_x = 0;
+                a.ease({scale_x: 1, duration: 200, mode: Clutter.AnimationMode.EASE_OUT_QUAD});
+            })],
+        ];
+        this._powerFlyout = {a, saved, ids, menu};
+    }
+
+    _disablePowerFlyout() {
+        const f = this._powerFlyout;
+        if (!f)
+            return;
+        for (const [obj, id] of f.ids)
+            obj.disconnect(id);
+        const a = f.a;
+        a.remove_all_transitions();
+        a.scale_x = 1;
+        a.translation_x = 0;
+        a.translation_y = 0;
+        a.remove_style_class_name('top-menubar-power-flyout');
+        a.get_parent()?.remove_child(a);
+        f.saved.parent.add_child(a);
+        a.x_align = f.saved.xAlign;
+        a.y_align = f.saved.yAlign;
+        for (const c of f.saved.constraints)
+            a.add_constraint(c);
+        this._powerFlyout = null;
+    }
+
+    _disableSysColumn() {
+        const row = this._sysCol;
+        if (!row)
+            return;
+        this._disablePowerFlyout();
+        const qs = Main.panel.statusArea.quickSettings;
+        const item = qs._system._systemItem;
+        const menu = qs.menu;
+        const grid = menu._grid;
+        const box = menu.box;
+        const index = box.get_children().indexOf(row);
+        row.remove_child(grid);
+        row.remove_child(item);
+        box.remove_child(row);
+        box.insert_child_at_index(grid, index);
+        row.destroy();
+        item.remove_style_class_name('top-menubar-sys-column');
+        item.child.vertical = false;
+        item.x_expand = this._sysSaved.xExpand;
+        item.y_align = this._sysSaved.yAlign;
+        const sib = this._sysSaved.sibling;
+        if (sib && sib.get_parent() === grid)
+            grid.insert_child_below(item, sib);
+        else
+            grid.insert_child_at_index(item, 1);
+        menu._grid.layout_manager.child_set_property(grid, item, 'column-span', 2);
+        this._sysCol = null;
+        this._sysSaved = null;
+    }
+
+
+    // Remove the system buttons row from quick settings and replace the
+    // panel's power indicator icon with a real power button whose menu
+    // mirrors the stock power submenu (same translated labels and actions).
+    _enablePowerButton() {
+        const qs = Main.panel.statusArea.quickSettings;
+        const sys = qs?._system;
+        const item = sys?._systemItem;
+        if (!item || this._powerBtn)
+            return;
+        this._pbSaved = {itemVisible: item.visible, sysVisible: sys.visible};
+        item.visible = false;
+        sys.visible = false;
+
+        const btn = new PanelMenu.Button(0.0, 'Power', false);
+        btn.add_child(new St.Icon({
+            icon_name: 'system-shutdown-symbolic',
+            style_class: 'system-status-icon',
+        }));
+        const rebuild = () => {
+            btn.menu.removeAll();
+            for (const orig of item.menu._getMenuItems()) {
+                if (orig instanceof PopupMenu.PopupSeparatorMenuItem) {
+                    btn.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+                    continue;
+                }
+                if (!orig.visible || !orig.label)
+                    continue;
+                const mi = new PopupMenu.PopupMenuItem(orig.label.text);
+                mi.connect('activate', () => orig.activate(Clutter.get_current_event()));
+                btn.menu.addMenuItem(mi);
+            }
+        };
+        btn.menu.connect('open-state-changed', (m, open) => {
+            if (open)
+                rebuild();
+        });
+        rebuild();
+        Main.panel.addToStatusArea('top-menubar-power', btn,
+            Main.panel._rightBox.get_n_children(), 'right');
+        this._powerBtn = btn;
+    }
+
+    _disablePowerButton() {
+        if (!this._powerBtn)
+            return;
+        this._powerBtn.destroy();
+        this._powerBtn = null;
+        const sys = Main.panel.statusArea.quickSettings._system;
+        sys._systemItem.visible = this._pbSaved.itemVisible;
+        sys.visible = this._pbSaved.sysVisible;
+        this._pbSaved = null;
+    }
+
     disable() {
+        this._disablePowerButton();
+        if (this._extStateId) {
+            Main.extensionManager.disconnect(this._extStateId);
+            this._extStateId = 0;
+        }
+        this._unadopt();
+        const clock = Main.panel.statusArea.dateMenu?.container;
+        if (this._clockMoved && clock?.get_parent() === Main.panel._rightBox) {
+            Main.panel._rightBox.remove_child(clock);
+            Main.panel._centerBox.insert_child_at_index(clock, 0);
+        }
+        this._clockMoved = false;
         if (this._focusId) {
             global.display.disconnect(this._focusId);
             this._focusId = 0;

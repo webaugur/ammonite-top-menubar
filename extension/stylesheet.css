@@ -1,1 +1,67 @@
-.top-menubar-box .panel-button { -natural-hpadding: 8px; -minimum-hpadding: 4px; }
+.top-menubar-box .panel-button,
+.panel-button.top-menubar-adopted { -natural-hpadding: 8px; -minimum-hpadding: 4px; font-weight: normal; }
+.panel-button.top-menubar-adopted StLabel { font-weight: normal; }
+
+/* Even spacing for every indicator in the right panel box (clock included). */
+#panelRight .panel-button {
+  -natural-hpadding: 6px;
+  -minimum-hpadding: 4px;
+  margin: 0;
+}
+
+
+/* Square highlight corners on panel buttons and their dropdown menu items. */
+#panel .panel-button,
+#panel .panel-button:hover,
+#panel .panel-button:active,
+#panel .panel-button:checked,
+#panel .panel-button:focus,
+.popup-menu-item,
+.popup-menu-item:hover,
+.popup-menu-item:focus,
+.popup-menu-item:active,
+.popup-menu-item:checked {
+  border-radius: 0;
+}
+
+/* Clock: GNOME draws its highlight on the inner .clock pill, so square that
+   and give it the same padding as the other buttons. */
+#panel .panel-button.clock-display {
+  -natural-hpadding: 0;
+  -minimum-hpadding: 0;
+}
+#panel .panel-button.clock-display .clock,
+#panel .panel-button.clock-display:hover .clock,
+#panel .panel-button.clock-display:active .clock,
+#panel .panel-button.clock-display:checked .clock,
+#panel .panel-button.clock-display:focus .clock {
+  border-radius: 0;
+  padding: 0 6px;
+}
+
+/* Panel dropdowns flush to the panel and screen edge: -arrow-rise is both the
+   gap under the panel and the inset from the screen edge (boxpointer.js). */
+.popup-menu-boxpointer {
+  -arrow-rise: 0px;
+  -boxpointer-gap: 0px;
+}
+.panel-menu .popup-menu-content,
+.quick-settings {
+  border-radius: 0;
+  border-top-width: 0;
+  border-right-width: 0;
+  box-shadow: none;
+}
+/* Square buttons on the quick settings top row only. */
+.quick-settings .icon-button,
+.quick-settings-system-item .icon-button {
+  border-radius: 0;
+}
+
+/* System buttons column flush to the right edge of quick settings. */
+
+.top-menubar-qs-row { spacing: 12px; }
+.top-menubar-sys-column > StBoxLayout { spacing: 6px; }
+
+/* Power flyout: square, sits against the button column. */
+.top-menubar-power-flyout .quick-toggle-menu { border-radius: 0; min-width: 240px; }
