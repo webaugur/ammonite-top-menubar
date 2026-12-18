@@ -15,7 +15,7 @@ UUID=top-menubar@webaugur.com
 SRC="$REPO/extension"
 DAEMON="$REPO/daemon"
 ARCH="$(dpkg --print-architecture)"
-DEBVER="${TOPMENUBAR_DEBVER:-2.2-1}"
+DEBVER="${TOPMENUBAR_DEBVER:-2.2-2}"
 EXTDIR=/usr/share/gnome-shell/extensions/$UUID
 ROOT="${TMPDIR:-/tmp}/$PKG-root"
 
@@ -74,6 +74,20 @@ EOF
 
 cat > "$ROOT/usr/share/doc/$PKG/changelog.Debian" <<EOF
 $PKG ($DEBVER) stable; urgency=medium
+
+  * 2.2-2: classic cascading flyout submenus (David: menus should disclose on
+    hover and expand to the right, not into an inline accordion):
+    - Applications categories, Favorites > Recent Documents, and GTK app-menu
+      submenus (org.gtk.Menus, nested) open as flyouts to the right of the
+      parent menu on hover (~80 ms delay; diagonal-aim guard keeps the open
+      flyout while the pointer moves into it), with monitor clamping,
+      right-edge flip, and wheel/touchpad scrolling for tall flyouts.
+    - Parent menu size and position stay unchanged when a flyout opens; the
+      parent row stays highlighted while its flyout is open.
+    - Click opens a flyout without collapsing it; Right/Enter open and focus
+      the flyout, Left/Escape close only the innermost flyout.
+    - Flyouts are children of the top-level menu, so closing the menu hides
+      every flyout; disable() leaves no flyout actors behind.
 
   * Break up GNOME Quick Settings into standalone right-side icon menus (#3):
     - Integrated inline 3x-width (48px) volume slider with Audio Nanny

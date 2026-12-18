@@ -6,6 +6,7 @@
 import Atk from 'gi://Atk';
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
+import GObject from 'gi://GObject';
 import GLib from 'gi://GLib';
 import St from 'gi://St';
 
@@ -205,6 +206,777 @@ function capSubmenuViewport(menu, scrollView, maxHeightPx) {
     });
 }
 
+
+// ---------------------------------------------------------------------------
+// 2.2-2: classic cascading flyout submenus (hover to open, expand to the right)
+//
+// GNOME's PopupSubMenuMenuItem expands inline inside the parent menu, which
+// pushed the rows below it into a tiny sliver (David, t792u). FlyoutSubMenuItem
+// looks like a submenu row (icon, label, right chevron) but shows its children
+// in a floating panel beside the parent menu.
+//
+// The floating panel is a child of the top-level menu's BoxPointer, not of
+// Main.uiGroup: the panel menu manager holds a modal grab on the BoxPointer and
+// treats button presses outside it as "clicked outside, close". A descendant
+// receives pointer events normally and counts as inside. BoxPointer renders
+// itself offscreen (which clips to its allocation), so offscreen redirect is
+// disabled on menus that own flyouts.
+// ---------------------------------------------------------------------------
+
+const FLYOUT_OPEN_DELAY_MS = 80;      // first flyout in a menu
+const FLYOUT_SWITCH_DELAY_MS = 60;    // sibling submenu row while another flyout is open
+const FLYOUT_AIM_DELAY_MS = 300;      // pointer is heading into the open flyout
+const FLYOUT_CLOSE_GRACE_MS = 260;    // pointer left the row / flyout
+const FLYOUT_SIBLING_GRACE_MS = 220;  // pointer settled on a plain sibling row
+const FLYOUT_OVERLAP_PX = 2;
+const FLYOUT_ROW_ALIGN_PX = 4;
+
+function stageRect(actor) {
+    const [x, y] = actor.get_transformed_position();
+    const [w, h] = actor.get_transformed_size();
+    return {x1: x, y1: y, x2: x + w, y2: y + h, w, h};
+}
+
+function rectContains(r, x, y) {
+    return r && x >= r.x1 && x <= r.x2 && y >= r.y1 && y <= r.y2;
+}
+
+function sign(px, py, ax, ay, bx, by) {
+    return (px - bx) * (ay - by) - (ax - bx) * (py - by);
+}
+
+function pointInTriangle(px, py, a, b, c) {
+    const d1 = sign(px, py, a[0], a[1], b[0], b[1]);
+    const d2 = sign(px, py, b[0], b[1], c[0], c[1]);
+    const d3 = sign(px, py, c[0], c[1], a[0], a[1]);
+    const hasNeg = d1 < 0 || d2 < 0 || d3 < 0;
+    const hasPos = d1 > 0 || d2 > 0 || d3 > 0;
+    return !(hasNeg && hasPos);
+}
+
+class FlyoutMenu extends PopupMenu.PopupMenuBase {
+    constructor(ownerItem) {
+        super(ownerItem, 'popup-menu-content');
+        this.ownerItem = ownerItem;
+        this.actor = new St.BoxLayout({
+            style_class: 'popup-menu top-menubar-flyout',
+            orientation: Clutter.Orientation.VERTICAL,
+            reactive: true,
+            visible: false,
+        });
+        this.actor._delegate = this;
+        this.scrollView = new St.ScrollView({
+            style_class: 'top-menubar-scroll top-menubar-flyout-scroll',
+            hscrollbar_policy: St.PolicyType.NEVER,
+            vscrollbar_policy: St.PolicyType.AUTOMATIC,
+            overlay_scrollbars: true,
+            child: this.box,
+        });
+        this.actor.add_child(this.scrollView);
+        this.box.style_class = 'popup-menu-content top-menubar-flyout-content';
+        attachWheelScroll(this.scrollView);
+        this._childFlyout = null;   // open FlyoutSubMenuItem inside this flyout
+        this._host = null;          // top-level BoxPointer holding the actor
+        this.side = 'right';
+        this.actor.connect('destroy', () => {
+            this._destroyed = true;
+        });
+        // Arrow Left closes this flyout and returns focus to its parent row.
+        this.actor.connect('key-press-event', (_a, event) => {
+            const sym = event.get_key_symbol();
+            const rtl = this.actor.get_text_direction() === Clutter.TextDirection.RTL;
+            const backKey = rtl ? Clutter.KEY_Right : Clutter.KEY_Left;
+            if (this.isOpen && sym === backKey) {
+                const owner = this.ownerItem;
+                owner.closeFlyout();
+                owner.actor.grab_key_focus();
+                return Clutter.EVENT_STOP;
+            }
+            return Clutter.EVENT_PROPAGATE;
+        });
+    }
+
+    get isFlyoutMenu() {
+        return true;
+    }
+
+    open(_animate) {
+        if (this.isOpen || this.isEmpty())
+            return;
+        this.isOpen = true;
+        this.emit('open-state-changed', true);
+    }
+
+    close(_animate) {
+        if (this._childFlyout) {
+            const c = this._childFlyout;
+            this._childFlyout = null;
+            c.closeFlyout();
+        }
+        if (!this.isOpen)
+            return;
+        this.isOpen = false;
+        if (this._activeMenuItem)
+            this._activeMenuItem.active = false;
+        this.actor?.hide();
+        this.emit('open-state-changed', false);
+    }
+
+    destroy() {
+        if (this._destroyed)
+            return;
+        super.destroy();
+    }
+}
+
+const FlyoutSubMenuItem = GObject.registerClass(
+class FlyoutSubMenuItem extends PopupMenu.PopupBaseMenuItem {
+    _init(text, wantIcon = false) {
+        super._init();
+        this.add_style_class_name('popup-submenu-menu-item');
+        this.add_style_class_name('top-menubar-flyout-parent');
+
+        if (wantIcon) {
+            this.icon = new St.Icon({style_class: 'popup-menu-icon'});
+            this.add_child(this.icon);
+        }
+        this.label = new St.Label({
+            text,
+            y_expand: true,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this.add_child(this.label);
+        this.label_actor = this.label;
+
+        const expander = new St.Bin({
+            style_class: 'popup-menu-item-expander',
+            x_expand: true,
+        });
+        this.add_child(expander);
+        this._triangle = new St.Icon({
+            style_class: 'popup-menu-arrow',
+            icon_name: 'pan-end-symbolic',
+            accessible_role: Atk.Role.ARROW,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this.add_child(this._triangle);
+        this.add_accessible_state(Atk.StateType.EXPANDABLE);
+
+        this.menu = new FlyoutMenu(this);
+        this.isFlyoutItem = true;
+        this._openTimer = 0;
+        this._closeTimer = 0;
+
+        this.connect('notify::hover', () => this._onHoverChanged());
+        this.menu.actor.connect('notify::hover', () => this._onFlyoutHoverChanged());
+        this.connect('notify::active', () => {
+            if (this.menu.isOpen && !this.active)
+                this.add_style_pseudo_class('selected');
+        });
+        this.connect('destroy', () => this._onDestroy());
+    }
+
+    get isOpen() {
+        return this.menu.isOpen;
+    }
+
+    _setParent(parent) {
+        super._setParent(parent);
+        this.menu._setParent(parent);
+        // Keep the (hidden) flyout actor in the stage so theme lookups on it
+        // never warn "not in the stage"; it is re-parented to the top menu on open.
+        try {
+            const top = parent?._getTopMenu?.();
+            const host = top?.actor;
+            if (host && !this.menu.actor.get_parent()) {
+                host.add_child(this.menu.actor);
+                // Lay out the hidden actor once so Clutter does not warn
+                // "needs an allocation" before it is first shown.
+                const [, pw] = this.menu.actor.get_preferred_width(-1);
+                const [, ph] = this.menu.actor.get_preferred_height(pw);
+                const box = new Clutter.ActorBox();
+                box.x1 = 0;
+                box.y1 = 0;
+                box.x2 = Math.max(1, Math.round(pw));
+                box.y2 = Math.max(1, Math.round(ph));
+                this.menu.actor.allocate(box);
+            }
+        } catch (_e) {}
+    }
+
+    _container() {
+        return this._parent;
+    }
+
+    _topMenu() {
+        return this._parent ? this._parent._getTopMenu() : null;
+    }
+
+    _controller() {
+        return this._topMenu()?._tmFlyouts ?? null;
+    }
+
+    // --- hover ---
+
+    _onHoverChanged() {
+        const ctl = this._controller();
+        if (!ctl)
+            return;
+        if (this.hover) {
+            this._cancelClose();
+            this.scheduleOpenFromHover();
+        } else {
+            this._cancelOpen();
+            if (this.menu.isOpen)
+                this._scheduleClose(FLYOUT_CLOSE_GRACE_MS);
+        }
+    }
+
+    _onFlyoutHoverChanged() {
+        if (this.menu.actor.hover) {
+            this._cancelClose();
+        } else if (this.menu.isOpen) {
+            this._scheduleClose(FLYOUT_CLOSE_GRACE_MS);
+        }
+    }
+
+    _cancelOpen() {
+        if (this._openTimer) {
+            GLib.source_remove(this._openTimer);
+            this._openTimer = 0;
+        }
+    }
+
+    _cancelClose() {
+        if (this._closeTimer) {
+            GLib.source_remove(this._closeTimer);
+            this._closeTimer = 0;
+        }
+        // hovering a child flyout keeps this one open too
+        const parentMenu = this._container();
+        if (parentMenu?.isFlyoutMenu)
+            parentMenu.ownerItem?._cancelClose();
+    }
+
+    // Hover entered this submenu row. Open after a short delay; if a sibling
+    // flyout is open and the pointer is heading into it (diagonal aim), keep
+    // waiting until the pointer stops or leaves this row.
+    scheduleOpenFromHover() {
+        if (this.menu.isOpen || !this.sensitive)
+            return;
+        this._cancelOpen();
+        const container = this._container();
+        const siblingOpen = () => {
+            const o = container?._tmOpenFlyout;
+            return o && o !== this && o.menu.isOpen ? o : null;
+        };
+        const initial = siblingOpen() ? FLYOUT_SWITCH_DELAY_MS : FLYOUT_OPEN_DELAY_MS;
+        this._hoverSince = GLib.get_monotonic_time() / 1000;
+        this._openTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, initial, () => {
+            this._openTimer = 0;
+            if (!this.hover)
+                return GLib.SOURCE_REMOVE;
+            const sib = siblingOpen();
+            const ctl = this._controller();
+            if (!sib || !ctl || !ctl.pointerAimingAt(sib.menu) || ctl.pointerStopped()) {
+                this.openFlyout(false);
+                return GLib.SOURCE_REMOVE;
+            }
+            this._openTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 40, () => {
+                if (!this.hover) {
+                    this._openTimer = 0;
+                    return GLib.SOURCE_REMOVE;
+                }
+                const s2 = siblingOpen();
+                if (!s2 || !ctl.pointerAimingAt(s2.menu) || ctl.pointerStopped()) {
+                    this._openTimer = 0;
+                    this.openFlyout(false);
+                    return GLib.SOURCE_REMOVE;
+                }
+                return GLib.SOURCE_CONTINUE;
+            });
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _scheduleClose(delay) {
+        this._cancelCloseTimerOnly();
+        this._closeTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delay, () => {
+            this._closeTimer = 0;
+            if (!this.menu.isOpen)
+                return GLib.SOURCE_REMOVE;
+            if (this._pointerInsideChain())
+                return GLib.SOURCE_REMOVE;
+            this.closeFlyout();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _cancelCloseTimerOnly() {
+        if (this._closeTimer) {
+            GLib.source_remove(this._closeTimer);
+            this._closeTimer = 0;
+        }
+    }
+
+    // Pointer is over this row, this flyout, or any descendant flyout.
+    _pointerInsideChain() {
+        if (this.hover)
+            return true;
+        let m = this.menu;
+        while (m) {
+            if (m.actor.hover)
+                return true;
+            const c = m._childFlyout;
+            m = c ? c.menu : null;
+        }
+        // Fallback: geometry check (hover flags can lag synthetic motion).
+        const [px, py] = global.get_pointer();
+        if (this.mapped && rectContains(stageRect(this), px, py))
+            return true;
+        m = this.menu;
+        while (m) {
+            if (m.actor.visible && rectContains(stageRect(m.actor), px, py))
+                return true;
+            const c = m._childFlyout;
+            m = c ? c.menu : null;
+        }
+        return false;
+    }
+
+    siblingHovered() {
+        if (!this.menu.isOpen)
+            return;
+        this._cancelCloseTimerOnly();
+        this._closeTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, FLYOUT_SIBLING_GRACE_MS, () => {
+            if (!this.menu.isOpen) {
+                this._closeTimer = 0;
+                return GLib.SOURCE_REMOVE;
+            }
+            const ctl = this._controller();
+            // Keep waiting while the pointer is heading into this flyout.
+            if (ctl && ctl.pointerAimingAt(this.menu) && !ctl.pointerStopped() &&
+                !this._pointerInsideChain())
+                return GLib.SOURCE_CONTINUE;
+            this._closeTimer = 0;
+            if (!this._pointerInsideChain())
+                this.closeFlyout();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    // --- open / close ---
+
+    openFlyout(focusFirst = false) {
+        this._cancelOpen();
+        this._cancelCloseTimerOnly();
+        const container = this._container();
+        const top = this._topMenu();
+        if (!container || !top)
+            return;
+        const ctl = top._tmFlyouts;
+        ctl?.prepareTopMenu(top);
+        ctl?.startTracking();
+
+        if (container._tmOpenFlyout && container._tmOpenFlyout !== this)
+            container._tmOpenFlyout.closeFlyout();
+        container._tmOpenFlyout = this;
+        if (container.isFlyoutMenu)
+            container._childFlyout = this;
+
+        if (!this.menu.isOpen) {
+            if (this.menu.isEmpty())
+                return;
+            this.menu.open();
+        }
+        ctl?.placeFlyout(this);
+        this.add_style_pseudo_class('selected');
+        this.add_style_pseudo_class('open');
+        this.add_accessible_state(Atk.StateType.EXPANDED);
+        if (focusFirst) {
+            const first = this.menu._getMenuItems().find(i => i.reactive && i.can_focus && i.visible);
+            if (first)
+                first.actor.grab_key_focus();
+            else
+                this.menu.actor.grab_key_focus?.();
+        }
+    }
+
+    closeFlyout() {
+        this._cancelOpen();
+        this._cancelCloseTimerOnly();
+        const container = this._container();
+        if (container && container._tmOpenFlyout === this)
+            container._tmOpenFlyout = null;
+        if (container?.isFlyoutMenu && container._childFlyout === this)
+            container._childFlyout = null;
+        if (this.menu.isOpen)
+            this.menu.close();
+        if (!this.menu._destroyed)
+            this.menu.actor?.hide();
+        if (this._destroyedItem)
+            return;
+        this.remove_style_pseudo_class('open');
+        this.remove_accessible_state(Atk.StateType.EXPANDED);
+        if (!this.hover && !this.has_key_focus())
+            this.remove_style_pseudo_class('selected');
+    }
+
+    _onDestroy() {
+        this._cancelOpen();
+        this._cancelCloseTimerOnly();
+        this._destroyedItem = true;
+        const container = this._container();
+        if (container && container._tmOpenFlyout === this)
+            container._tmOpenFlyout = null;
+        try {
+            this.menu.destroy();
+        } catch (_e) {}
+    }
+
+    activate(_event) {
+        // Click / Enter: open immediately; never collapse an open flyout.
+        if (!this.menu.isOpen)
+            this.openFlyout(false);
+    }
+
+    vfunc_key_press_event(event) {
+        const symbol = event.get_key_symbol();
+        const rtl = this.get_text_direction() === Clutter.TextDirection.RTL;
+        const openKey = rtl ? Clutter.KEY_Left : Clutter.KEY_Right;
+        const closeKey = rtl ? Clutter.KEY_Right : Clutter.KEY_Left;
+        if (symbol === openKey) {
+            this.openFlyout(true);
+            return Clutter.EVENT_STOP;
+        }
+        if (symbol === closeKey && this.menu.isOpen) {
+            this.closeFlyout();
+            return Clutter.EVENT_STOP;
+        }
+        if ((symbol === Clutter.KEY_Return || symbol === Clutter.KEY_KP_Enter ||
+             symbol === Clutter.KEY_space)) {
+            this.openFlyout(true);
+            return Clutter.EVENT_STOP;
+        }
+        return super.vfunc_key_press_event(event);
+    }
+});
+
+// Per top-level menu controller: hosts flyout actors, placement, keys.
+class FlyoutController {
+    constructor(topMenu) {
+        this.topMenu = topMenu;
+        this.host = topMenu.actor;
+        this._flyouts = new Set();
+        this._ids = [];
+        this._hostAllocId = 0;
+    }
+
+    prepareTopMenu(top) {
+        const host = top.actor;
+        try {
+            host.set_offscreen_redirect(Clutter.OffscreenRedirect.DISABLED ?? 0);
+        } catch (_e) {}
+        host.clip_to_allocation = false;
+    }
+
+    register(item) {
+        this._flyouts.add(item);
+    }
+
+    unregister(item) {
+        this._flyouts.delete(item);
+    }
+
+    openFlyouts() {
+        return [...this._flyouts].filter(i => i.menu.isOpen);
+    }
+
+    closeAll() {
+        this.stopTracking();
+        for (const item of this._flyouts) {
+            try {
+                item.closeFlyout();
+            } catch (_e) {}
+        }
+    }
+
+    deepestOpen() {
+        const open = this.openFlyouts();
+        if (!open.length)
+            return null;
+        // deepest = one whose menu has no open child flyout
+        return open.find(i => !i.menu._childFlyout) ?? open[open.length - 1];
+    }
+
+    // Pointer history. Stage captured-events do not reach us reliably while a
+    // menu holds the modal grab, so sample global.get_pointer() on a short
+    // timer while any flyout of this menu is open.
+    samplePointer() {
+        const [x, y] = global.get_pointer();
+        const last = this._samples.length ? this._samples[this._samples.length - 1] : null;
+        if (last && Math.abs(last[0] - x) < 0.5 && Math.abs(last[1] - y) < 0.5) {
+            this._stillSince ??= last[2];
+            return;
+        }
+        this._stillSince = null;
+        this._samples.push([x, y, GLib.get_monotonic_time() / 1000]);
+        if (this._samples.length > 12)
+            this._samples.shift();
+    }
+
+    startTracking() {
+        if (this._trackId)
+            return;
+        this._samples = [];
+        this.samplePointer();
+        this._trackId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 30, () => {
+            this.samplePointer();
+            return GLib.SOURCE_CONTINUE;
+        });
+    }
+
+    stopTracking() {
+        if (this._trackId) {
+            GLib.source_remove(this._trackId);
+            this._trackId = 0;
+        }
+    }
+
+    // Sample ~90 ms ago, so the direction reflects the recent movement.
+    _referenceSample() {
+        if (!this._samples.length)
+            return null;
+        const now = GLib.get_monotonic_time() / 1000;
+        for (const smp of this._samples) {
+            if (now - smp[2] <= 120)
+                return smp;
+        }
+        return this._samples[0];
+    }
+
+    pointerStopped() {
+        if (this._stillSince === null || this._stillSince === undefined)
+            return false;
+        return GLib.get_monotonic_time() / 1000 - this._stillSince >= 150;
+    }
+
+    pointerAimingAt(flyoutMenu) {
+        this.samplePointer();
+        if (!flyoutMenu.actor.visible || !this._samples.length)
+            return false;
+        const [cx, cy] = global.get_pointer();
+        const r = stageRect(flyoutMenu.actor);
+        if (!Number.isFinite(r.x1))
+            return false;
+        if (rectContains(r, cx, cy))
+            return true;
+        const ref = this._referenceSample();
+        if (!ref)
+            return false;
+        const toRight = flyoutMenu.side !== 'left';
+        // Not moving toward the flyout horizontally.
+        if (toRight ? cx < ref[0] + 1 : cx > ref[0] - 1)
+            return false;
+        const edgeX = toRight ? r.x1 : r.x2;
+        return pointInTriangle(cx, cy, [ref[0], ref[1]], [edgeX, r.y1 - 8], [edgeX, r.y2 + 8]);
+    }
+
+    placeFlyout(item) {
+        const fly = item.menu;
+        const host = this.host;
+        const actor = fly.actor;
+        if (actor.get_parent() !== host) {
+            actor.get_parent()?.remove_child(actor);
+            host.add_child(actor);
+        }
+        fly._host = host;
+        host.set_child_above_sibling(actor, null);
+        actor.show();
+
+        const top = this.topMenu;
+        const container = item._container();
+        let parentActor;
+        if (container?.isFlyoutMenu)
+            parentActor = container.actor;
+        else
+            parentActor = top.actor;
+        const parent = stageRect(parentActor);
+        const row = stageRect(item);
+
+        const mon = Main.layoutManager.findMonitorForActor(item) ?? Main.layoutManager.primaryMonitor;
+        const monRight = mon.x + mon.width;
+        const panelBottom = Math.max(mon.y + (Main.panel?.height ?? 0), mon.y);
+        const monBottom = mon.y + mon.height;
+        const availH = Math.max(120, monBottom - panelBottom - 4);
+
+        // Natural size, unconstrained height first.
+        fly.scrollView.style = null;
+        fly.scrollView.set_height(-1);
+        actor.set_height(-1);
+        const [, natW] = actor.get_preferred_width(-1);
+        const [, natH] = actor.get_preferred_height(natW);
+        const h = Math.min(natH, availH);
+        if (natH > availH) {
+            fly.scrollView.style = 'max-height: ' + Math.max(80, availH - 2) + 'px;';
+        }
+
+        // Side: prefer the side the parent flyout opened on, else right; flip if no room.
+        let preferLeft = container?.isFlyoutMenu ? container.side === 'left' : false;
+        let side;
+        if (!preferLeft) {
+            side = (parent.x2 - FLYOUT_OVERLAP_PX + natW <= monRight) ? 'right' : 'left';
+        } else {
+            side = (parent.x1 + FLYOUT_OVERLAP_PX - natW >= mon.x) ? 'left' : 'right';
+        }
+        if (side === 'left' && parent.x1 + FLYOUT_OVERLAP_PX - natW < mon.x &&
+            parent.x2 - FLYOUT_OVERLAP_PX + natW > monRight)
+            side = (monRight - parent.x2) >= (parent.x1 - mon.x) ? 'right' : 'left';
+        fly.side = side;
+
+        let sx = side === 'right' ? parent.x2 - FLYOUT_OVERLAP_PX : parent.x1 + FLYOUT_OVERLAP_PX - natW;
+        sx = Math.max(mon.x, Math.min(sx, monRight - natW));
+        let sy = row.y1 - FLYOUT_ROW_ALIGN_PX;
+        sy = Math.min(sy, monBottom - h);
+        sy = Math.max(sy, panelBottom);
+
+        const [ok, lx, ly] = host.transform_stage_point(sx, sy);
+        if (ok)
+            actor.set_position(Math.round(lx), Math.round(ly));
+        actor.set_size(Math.round(natW), Math.round(h));
+        this.allocateFlyout(actor);
+
+        // Keep alignment if the host moves (workspace zoom / open animation).
+        if (!this._hostAllocId) {
+            this._hostAllocId = host.connect('notify::allocation', () => this.repositionOpen());
+        }
+        if (!fly._scrollLinkId) {
+            const sv = container?.isFlyoutMenu ? container.scrollView : top._tmScrollView;
+            const adj = sv?.vadjustment;
+            if (adj) {
+                fly._scrollLinkId = adj.connect('notify::value', () => {
+                    if (fly.isOpen)
+                        this.placeFlyout(item);
+                });
+                fly._scrollAdj = adj;
+            }
+        }
+        this.register(item);
+    }
+
+    // BoxPointer.vfunc_allocate only allocates its bin and border, so extra
+    // children are never allocated by layout. Allocate the flyout (and its
+    // subtree) explicitly at its fixed position.
+    allocateFlyout(actor) {
+        try {
+            const x = Math.round(actor.x);
+            const y = Math.round(actor.y);
+            const w = Math.round(actor.width);
+            const h = Math.round(actor.height);
+            if (!(w > 0 && h > 0))
+                return;
+            const box = new Clutter.ActorBox();
+            box.x1 = x;
+            box.y1 = y;
+            box.x2 = x + w;
+            box.y2 = y + h;
+            actor.allocate(box);
+        } catch (e) {
+            console.warn(`top-menubar: flyout allocate failed: ${e.message}`);
+        }
+    }
+
+    repositionOpen() {
+        if (this._repositioning)
+            return;
+        this._repositioning = true;
+        try {
+            for (const item of this.openFlyouts()) {
+                if (item.mapped)
+                    this.placeFlyout(item);
+            }
+            for (const item of this._flyouts) {
+                if (item.menu.actor.get_parent() === this.host)
+                    this.allocateFlyout(item.menu.actor);
+            }
+        } finally {
+            this._repositioning = false;
+        }
+    }
+}
+
+function preallocateHiddenFlyout(actor) {
+    try {
+        // Clutter ignores allocate() on hidden actors; show, lay out, hide.
+        actor.show();
+        const [, pw] = actor.get_preferred_width(-1);
+        const [, ph] = actor.get_preferred_height(pw);
+        const box = new Clutter.ActorBox();
+        box.x1 = Math.round(actor.x);
+        box.y1 = Math.round(actor.y);
+        box.x2 = box.x1 + Math.max(1, Math.round(pw));
+        box.y2 = box.y1 + Math.max(1, Math.round(ph));
+        actor.allocate(box);
+    } catch (_e) {
+    } finally {
+        actor.hide();
+    }
+}
+
+function ensureFlyoutController(topMenu) {
+    if (topMenu._tmFlyouts)
+        return topMenu._tmFlyouts;
+    const ctl = new FlyoutController(topMenu);
+    topMenu._tmFlyouts = ctl;
+    ctl.prepareTopMenu(topMenu);
+    topMenu.connect('open-state-changed', (_m, open) => {
+        if (!open)
+            ctl.closeAll();
+    });
+    topMenu.connect('menu-closed', () => ctl.closeAll());
+    if (!topMenu._tmCloseWrapped) {
+        topMenu._tmCloseWrapped = true;
+        const origClose = topMenu.close;
+        topMenu.close = function (animate) {
+            try {
+                const ev = Clutter.get_current_event?.();
+                if (ev && ev.type() === Clutter.EventType.KEY_PRESS &&
+                    ev.get_key_symbol() === Clutter.KEY_Escape && this.isOpen) {
+                    const deep = this._tmFlyouts?.deepestOpen();
+                    if (deep) {
+                        deep.closeFlyout();
+                        deep.actor.grab_key_focus();
+                        return;
+                    }
+                }
+            } catch (_e) {}
+            return origClose.call(this, animate);
+        };
+    }
+    topMenu.actor.connect('destroy', () => {
+        ctl.closeAll();
+        ctl.stopTracking();
+    });
+    // Plain rows: hovering one closes the open sibling flyout after a short grace.
+    return ctl;
+}
+
+function bindFlyoutSiblingHover(menu) {
+    for (const item of menu._getMenuItems()) {
+        if (item._tmFlyoutHoverBound || item.isFlyoutItem)
+            continue;
+        item._tmFlyoutHoverBound = true;
+        item.connect('notify::hover', () => {
+            if (!item.hover)
+                return;
+            const open = menu._tmOpenFlyout;
+            if (open && open.menu.isOpen)
+                open.siblingHovered();
+        });
+    }
+}
+
+
 export default class TopMenubarExtension extends Extension {
     enable() {
         this._handlers = [];
@@ -235,6 +1007,7 @@ export default class TopMenubarExtension extends Extension {
         this._netCache = null;
         this._ppdCache = null;
         this._systemPollId = 0;
+        this._flyoutKeyId = 0;
 
         this._initSystemSettings();
         this._hideQuickSettings();
@@ -305,11 +1078,15 @@ export default class TopMenubarExtension extends Extension {
         // Connect to shared Rust D-Bus backend (ammonite-menubar-daemon)
         this._initDaemon();
 
+        this._installFlyoutKeyHandler();
+
         this._focusId = global.display.connect('notify::focus-window', () => this._sync());
         this._sync();
     }
 
     disable() {
+        this._removeFlyoutKeyHandler();
+        this._closeAllFlyouts();
         this._restorePins();
         this._setAbsorbing(false);
         this._teardownDaemon();
@@ -361,6 +1138,73 @@ export default class TopMenubarExtension extends Extension {
         this._appMenusBox = null;
         this._menubarBox?.destroy();
         this._menubarBox = null;
+    }
+
+    // --- 2.2-2 cascading flyouts: keyboard + cleanup ---
+
+    _topMenus() {
+        const menus = [];
+        if (this._favBtn)
+            menus.push(this._favBtn.menu);
+        if (this._appsBtn)
+            menus.push(this._appsBtn.menu);
+        for (const b of this._buttons ?? [])
+            menus.push(b.menu);
+        return menus;
+    }
+
+    _closeAllFlyouts() {
+        for (const m of this._topMenus())
+            m._tmFlyouts?.closeAll();
+    }
+
+    _deepestOpenFlyout() {
+        for (const m of this._topMenus()) {
+            const ctl = m._tmFlyouts;
+            if (!m.isOpen || !ctl)
+                continue;
+            const d = ctl.deepestOpen();
+            if (d)
+                return d;
+        }
+        return null;
+    }
+
+    _installFlyoutKeyHandler() {
+        if (this._flyoutKeyId)
+            return;
+        // Capture phase on the stage runs before the panel menu manager's
+        // captured-event on the grabbed menu, so Escape/Left can close just the
+        // innermost flyout instead of the whole menu.
+        this._flyoutKeyId = global.stage.connect('captured-event', (_a, event) => {
+            if (event.type() !== Clutter.EventType.KEY_PRESS)
+                return Clutter.EVENT_PROPAGATE;
+            const sym = event.get_key_symbol();
+            const deep = this._deepestOpenFlyout();
+            if (!deep)
+                return Clutter.EVENT_PROPAGATE;
+            const rtl = deep.get_text_direction() === Clutter.TextDirection.RTL;
+            const backKey = rtl ? Clutter.KEY_Right : Clutter.KEY_Left;
+            if (sym === Clutter.KEY_Escape || sym === backKey) {
+                if (sym === backKey) {
+                    const focus = global.stage.get_key_focus();
+                    const inFlyout = focus && deep.menu.actor.contains(focus);
+                    if (!inFlyout && focus !== deep)
+                        return Clutter.EVENT_PROPAGATE;
+                }
+                deep.closeFlyout();
+                deep.actor.grab_key_focus();
+                return Clutter.EVENT_STOP;
+            }
+            return Clutter.EVENT_PROPAGATE;
+        });
+    }
+
+    _removeFlyoutKeyHandler() {
+        if (this._flyoutKeyId) {
+            global.stage.disconnect(this._flyoutKeyId);
+            this._flyoutKeyId = 0;
+        }
     }
 
     // --- Legacy apps-menu / places-menu visual hiding (never disables extensions) ---
@@ -839,7 +1683,7 @@ export default class TopMenubarExtension extends Extension {
 
         // 6. Recent Documents (instant open from pre-parsed mtime-cached daemon list)
         menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-        const recentSub = new PopupMenu.PopupSubMenuMenuItem('Recent Documents', true);
+        const recentSub = new FlyoutSubMenuItem('Recent Documents', true);
         recentSub.icon.icon_name = 'document-open-recent-symbolic';
         recentSub.add_style_class_name('top-menubar-item');
         recentSub.accessible_role = Atk.Role.MENU;
@@ -866,8 +1710,8 @@ export default class TopMenubarExtension extends Extension {
                 () => this._callDaemonBool('ClearRecent')
             ));
         }
-        configureMenuScrolling(recentSub.menu, 360);
         menu.addMenuItem(recentSub);
+        this._setupFlyouts(menu);
     }
 
     // --- Applications Button (flush 0px left popup, wheel-scrollable submenus) ---
@@ -910,7 +1754,7 @@ export default class TopMenubarExtension extends Extension {
 
         const subMaxH = Math.max(240, Math.floor(monHeight * 0.65));
         for (const cat of tree.categories ?? []) {
-            const catItem = new PopupMenu.PopupSubMenuMenuItem(cat.name, true);
+            const catItem = new FlyoutSubMenuItem(cat.name, true);
             catItem.icon.icon_name = cat.icon;
             catItem.icon.icon_size = 16;
             catItem.add_style_class_name('top-menubar-item');
@@ -927,9 +1771,9 @@ export default class TopMenubarExtension extends Extension {
                 );
                 catItem.menu.addMenuItem(appMi);
             }
-            configureMenuScrolling(catItem.menu, subMaxH);
             menu.addMenuItem(catItem);
         }
+        this._setupFlyouts(menu);
     }
 
     // --- Quick Settings breakup: standalone right-side icon menus & inline volume slider (#3) ---
@@ -2213,9 +3057,32 @@ export default class TopMenubarExtension extends Extension {
         }
     }
 
+    // 2.2-2: register every FlyoutSubMenuItem of a top-level menu with its
+    // controller and bind hover on plain rows (recursing into flyouts).
+    _setupFlyouts(menu) {
+        const ctl = ensureFlyoutController(menu);
+        ctl._flyouts.clear();
+        const walk = m => {
+            bindFlyoutSiblingHover(m);
+            for (const item of m._getMenuItems()) {
+                if (item.isFlyoutItem) {
+                    ctl.register(item);
+                    walk(item.menu);
+                }
+            }
+        };
+        walk(menu);
+        for (const item of ctl._flyouts) {
+            const actor = item.menu.actor;
+            if (!item.menu.isOpen && actor.get_parent() && !actor.visible)
+                preallocateHiddenFlyout(actor);
+        }
+    }
+
     _fill(menu, model) {
         menu.removeAll();
         this._fillSection(menu, model, true);
+        this._setupFlyouts(menu);
     }
 
     _fillSection(menu, model, first) {
@@ -2233,11 +3100,10 @@ export default class TopMenubarExtension extends Extension {
             const label = stripMnemonic(attr(model, i, 'label', 's')?.unpack());
             const sub = model.get_item_link(i, 'submenu');
             if (sub) {
-                const item = new PopupMenu.PopupSubMenuMenuItem(label);
+                const item = new FlyoutSubMenuItem(label);
                 item.accessible_role = Atk.Role.MENU;
                 item.accessible_name = label;
                 this._fillSection(item.menu, sub, true);
-                configureMenuScrolling(item.menu, 420);
                 menu.addMenuItem(item);
                 addedAny = true;
                 continue;

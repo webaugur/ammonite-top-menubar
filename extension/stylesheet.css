@@ -259,3 +259,35 @@
   opacity: 190;
 }
 
+
+/* 2.2-2: cascading flyout submenus (hover to open, expand to the right) */
+.top-menubar-flyout {
+  background-color: transparent;
+}
+
+.top-menubar-flyout-content {
+  border-radius: 0;
+  padding-left: 0;
+  padding-right: 0;
+  padding-top: 4px;
+  padding-bottom: 4px;
+  min-width: 200px;
+}
+
+.top-menubar-flyout .popup-menu-item {
+  margin-left: 0;
+  margin-right: 0;
+  padding: 5px 14px 5px 10px;
+  spacing: 8px;
+  border-radius: 0;
+}
+
+.top-menubar-flyout .popup-separator-menu-item {
+  margin-left: 0;
+  margin-right: 0;
+}
+
+/* Parent row stays highlighted while its flyout is open */
+.top-menubar-flyout-parent:open {
+  background-color: rgba(255, 255, 255, 0.12);
+}
