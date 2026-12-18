@@ -1,18 +1,23 @@
-// Top Panel Menubar: docks any GTK app's exported menubar (org.gtk.Menus +
-// org.gtk.Actions) into the GNOME Shell top panel. Not app-specific.
+// Ammonite Top Menubar: unified GNOME Shell 50 top panel menubar with
+// Ammonite Favorites (0px left), Applications, focused GTK app menus,
+// shell Go/Places absorption, wheel-scrollable menus, and accessibility tree.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import Atk from 'gi://Atk';
+import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import St from 'gi://St';
-import Clutter from 'gi://Clutter';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
-const BUS_NAME = 'com.webaugur.TopMenubar';
+const TOP_BUS_NAME = 'com.webaugur.TopMenubar';
+const DAEMON_BUS = 'com.webaugur.AmmoniteMenubar';
+const DAEMON_PATH = '/com/webaugur/AmmoniteMenubar';
+const DAEMON_IFACE = 'com.webaugur.AmmoniteMenubar';
 
 function stripMnemonic(label) {
     return (label ?? '').replace(/__/g, '\u0000').replace(/_/g, '').replace(/\u0000/g, '_');
@@ -23,206 +28,697 @@ function attr(model, index, name, type = null) {
     return v ? v : null;
 }
 
+function getCurrentLocale() {
+    return GLib.getenv('LC_MESSAGES') || GLib.getenv('LANG') || 'en_US.UTF-8';
+}
+
+function makeIcon(iconName, fallback = 'application-x-executable', size = 16) {
+    const name = iconName && iconName.length > 0 ? iconName : fallback;
+    if (name.startsWith('/')) {
+        const file = Gio.File.new_for_path(name);
+        return new St.Icon({
+            gicon: new Gio.FileIcon({file}),
+            icon_size: size,
+            style_class: 'top-menubar-item-icon',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+    }
+    return new St.Icon({
+        icon_name: name,
+        fallback_icon_name: fallback,
+        icon_size: size,
+        style_class: 'top-menubar-item-icon',
+        y_align: Clutter.ActorAlign.CENTER,
+    });
+}
+
+function attachWheelScroll(scrollView) {
+    if (!scrollView || scrollView._topMenubarWheelBound)
+        return;
+    scrollView._topMenubarWheelBound = true;
+    scrollView.enable_mouse_scrolling = true;
+    scrollView.connect('scroll-event', (_actor, event) => {
+        const vadj = scrollView.vadjustment ?? scrollView.get_vscroll_bar?.()?.adjustment;
+        if (!vadj)
+            return Clutter.EVENT_PROPAGATE;
+        const step = Math.max(vadj.step_increment || 32, 32);
+        const dir = event.get_scroll_direction();
+        let delta = 0;
+        if (dir === Clutter.ScrollDirection.UP) {
+            delta = -step * 2;
+        } else if (dir === Clutter.ScrollDirection.DOWN) {
+            delta = step * 2;
+        } else if (dir === Clutter.ScrollDirection.SMOOTH) {
+            const [, dy] = event.get_scroll_delta();
+            delta = dy * step * 1.5;
+        } else {
+            return Clutter.EVENT_PROPAGATE;
+        }
+        const maxVal = Math.max(0, vadj.upper - vadj.page_size);
+        if (maxVal <= 0)
+            return Clutter.EVENT_STOP;
+        const next = Math.max(0, Math.min(maxVal, vadj.value + delta));
+        vadj.value = next;
+        return Clutter.EVENT_STOP;
+    });
+}
+
+function configureMenuScrolling(menu, maxHeightPx) {
+    const scrollView = menu?.actor?._scrollView ?? menu?.box?.get_parent?.();
+    if (scrollView instanceof St.ScrollView) {
+        scrollView.hscrollbar_policy = St.PolicyType.NEVER;
+        scrollView.vscrollbar_policy = St.PolicyType.AUTOMATIC;
+        scrollView.overlay_scrollbars = true;
+        scrollView.style = `max-height: ${maxHeightPx}px;`;
+        attachWheelScroll(scrollView);
+    }
+}
+
 export default class TopMenubarExtension extends Extension {
     enable() {
-        this._enablePowerButton();
-        this._handlers = [];      // [object, id] pairs that belong to the current target
+        this._handlers = [];
+        this._subHandlers = [];
         this._buttons = [];
         this._key = null;
         this._renderId = 0;
-        this._box = new St.BoxLayout({style_class: 'top-menubar-box', y_align: Clutter.ActorAlign.FILL});
-        // Append at the end of the left box so Apps/Places stay at the far left.
-        Main.panel._leftBox.add_child(this._box);
+        this._appsCache = null;
+        this._placesCache = null;
+        this._daemonProxy = null;
+        this._daemonWatchId = 0;
+        this._daemonSigIds = [];
+        this._hiddenLegacy = new Map();
 
-        // Interim (until the unified menubar, ammonite#16): style the stock
-        // apps-menu/places-menu buttons like ours and label Places "Favorites".
-        this._adopted = new Map();
-        this._adopt();
-        // Interim: move the clock from the center to the left edge of the right box.
+        this._enablePowerButton();
+
+        // Unified top menubar root container at 0px left, 0px top with MENU_BAR a11y role
+        this._menubarBox = new St.BoxLayout({
+            style_class: 'top-menubar-root',
+            y_align: Clutter.ActorAlign.FILL,
+            accessible_role: Atk.Role.MENU_BAR,
+            accessible_name: 'Top Menubar',
+        });
+
+        this._favBtn = this._createFavoritesButton();
+        this._appsBtn = this._createApplicationsButton();
+        this._appMenusBox = new St.BoxLayout({
+            style_class: 'top-menubar-box',
+            y_align: Clutter.ActorAlign.FILL,
+        });
+
+        this._menubarBox.add_child(this._favBtn.container);
+        this._menubarBox.add_child(this._appsBtn.container);
+        this._menubarBox.add_child(this._appMenusBox);
+
+        Main.panel.menuManager.addMenu(this._favBtn.menu);
+        Main.panel.menuManager.addMenu(this._appsBtn.menu);
+
+        // Insert at index 0 of _leftBox so Favorites sits flush at 0px, 0px
+        Main.panel._leftBox.insert_child_at_index(this._menubarBox, 0);
+
+        // Visually hide legacy apps-menu/places-menu containers while active
+        // (never disabling or altering those extensions; restored on disable()).
+        this._hideLegacyMenus();
+        this._extStateId = Main.extensionManager.connect('extension-state-changed', () => {
+            this._hideLegacyMenus();
+        });
+
+        // Move clock from center to left edge of right box (preserved from 2.0)
         const clock = Main.panel.statusArea.dateMenu?.container;
         if (clock && clock.get_parent() === Main.panel._centerBox) {
             Main.panel._centerBox.remove_child(clock);
             Main.panel._rightBox.insert_child_at_index(clock, 0);
             this._clockMoved = true;
         }
-        this._extStateId = Main.extensionManager.connect('extension-state-changed', () => this._adopt());
 
-        this._nameId = Gio.bus_own_name(Gio.BusType.SESSION, BUS_NAME,
-            Gio.BusNameOwnerFlags.NONE, null, null, null);
+        // Own com.webaugur.TopMenubar so ammonite-shell hides its in-window bar
+        this._nameId = Gio.bus_own_name(
+            Gio.BusType.SESSION,
+            TOP_BUS_NAME,
+            Gio.BusNameOwnerFlags.NONE,
+            null,
+            null,
+            null
+        );
+
+        // Connect to shared Rust D-Bus backend (ammonite-menubar-daemon)
+        this._initDaemon();
 
         this._focusId = global.display.connect('notify::focus-window', () => this._sync());
         this._sync();
     }
 
-    _adopt() {
-        const findLabel = actor => {
-            if (actor instanceof St.Label)
-                return actor;
-            for (const c of actor.get_children()) {
-                const l = findLabel(c);
-                if (l)
-                    return l;
-            }
-            return null;
-        };
-        for (const [id, text] of [['apps-menu', null], ['places-menu', 'Favorites']]) {
-            const button = Main.panel.statusArea[id];
-            if (!button || this._adopted.get(id)?.button === button)
+    disable() {
+        this._setAbsorbing(false);
+        this._teardownDaemon();
+        this._disablePowerButton();
+
+        if (this._extStateId) {
+            Main.extensionManager.disconnect(this._extStateId);
+            this._extStateId = 0;
+        }
+        this._restoreLegacyMenus();
+
+        const clock = Main.panel.statusArea.dateMenu?.container;
+        if (this._clockMoved && clock?.get_parent() === Main.panel._rightBox) {
+            Main.panel._rightBox.remove_child(clock);
+            Main.panel._centerBox.insert_child_at_index(clock, 0);
+        }
+        this._clockMoved = false;
+
+        if (this._focusId) {
+            global.display.disconnect(this._focusId);
+            this._focusId = 0;
+        }
+        if (this._nameId) {
+            Gio.bus_unown_name(this._nameId);
+            this._nameId = 0;
+        }
+
+        this._clear();
+
+        if (this._favBtn) {
+            Main.panel.menuManager.removeMenu(this._favBtn.menu);
+            this._favBtn.destroy();
+            this._favBtn = null;
+        }
+        if (this._appsBtn) {
+            Main.panel.menuManager.removeMenu(this._appsBtn.menu);
+            this._appsBtn.destroy();
+            this._appsBtn = null;
+        }
+        this._appMenusBox?.destroy();
+        this._appMenusBox = null;
+        this._menubarBox?.destroy();
+        this._menubarBox = null;
+    }
+
+    // --- Legacy apps-menu / places-menu visual hiding (never disables extensions) ---
+
+    _hideLegacyMenus() {
+        for (const id of ['apps-menu', 'places-menu']) {
+            const btn = Main.panel.statusArea[id];
+            const container = btn?.container;
+            if (!container || this._hiddenLegacy.get(id)?.container === container)
                 continue;
-            button.add_style_class_name('top-menubar-adopted');
-            const label = findLabel(button);
-            const entry = {button, label, orig: label?.text};
-            if (label && text)
-                label.text = text;
-            this._adopted.set(id, entry);
+            this._hiddenLegacy.set(id, {container, visible: container.visible});
+            container.visible = false;
         }
     }
 
-    _unadopt() {
-        for (const {button, label, orig} of this._adopted?.values() ?? []) {
+    _restoreLegacyMenus() {
+        for (const {container, visible} of this._hiddenLegacy?.values() ?? []) {
             try {
-                button.remove_style_class_name('top-menubar-adopted');
-                if (label && orig !== undefined)
-                    label.text = orig;
-            } catch (e) {}
+                container.visible = visible;
+            } catch (_e) {}
         }
-        this._adopted = null;
+        this._hiddenLegacy?.clear();
     }
 
+    // --- Rust D-Bus backend (com.webaugur.AmmoniteMenubar) ---
 
-    // Move the quick settings system buttons (screenshot, settings, lock,
-    // power) out of the top row into a vertical column on the right edge.
-    _enableSysColumn() {
-        const qs = Main.panel.statusArea.quickSettings;
-        const item = qs?._system?._systemItem;
-        const menu = qs?.menu;
-        if (!item || !menu?._grid || this._sysCol)
-            return;
-        const grid = menu._grid;
-        const box = menu.box;
-        this._sysSaved = {
-            sibling: item.get_next_sibling(),
-            xExpand: item.x_expand,
-            yAlign: item.y_align,
-        };
-        grid.remove_child(item);
-        item.child.vertical = true;
-        item.x_expand = false;
-        item.y_align = Clutter.ActorAlign.START;
-        item.add_style_class_name('top-menubar-sys-column');
-
-        const index = box.get_children().indexOf(grid);
-        const row = new St.BoxLayout({style_class: 'top-menubar-qs-row', x_expand: true});
-        box.remove_child(grid);
-        grid.x_expand = true;
-        row.add_child(grid);
-        row.add_child(item);
-        box.insert_child_at_index(row, index);
-        this._sysCol = row;
-        this._enablePowerFlyout(item, menu);
+    _initDaemon() {
+        this._daemonWatchId = Gio.bus_watch_name(
+            Gio.BusType.SESSION,
+            DAEMON_BUS,
+            Gio.BusNameWatcherFlags.AUTO_START,
+            () => this._connectDaemonProxy(),
+            () => this._disconnectDaemonProxy()
+        );
+        // Kick off auto-activation immediately
+        this._connectDaemonProxy();
     }
 
-    // The power submenu normally drops down inside the toggle grid under the
-    // top row. Lift it out of the grid's overlay and fly it out to the left of
-    // the button column, top-aligned with the power button.
-    _enablePowerFlyout(item, menu) {
-        const shut = item.menu;
-        if (!shut?.actor)
+    _connectDaemonProxy() {
+        if (this._daemonProxy)
             return;
-        const a = shut.actor;
-        const btn = shut.sourceActor;
-        const saved = {
-            parent: a.get_parent(),
-            constraints: a.get_constraints(),
-            xAlign: a.x_align,
-            yAlign: a.y_align,
-        };
-        a.clear_constraints();
-        saved.parent.remove_child(a);
-        menu.actor.add_child(a);
-        a.x_align = Clutter.ActorAlign.START;
-        a.y_align = Clutter.ActorAlign.START;
-        a.add_style_class_name('top-menubar-power-flyout');
+        Gio.DBusProxy.new_for_bus(
+            Gio.BusType.SESSION,
+            Gio.DBusProxyFlags.NONE,
+            null,
+            DAEMON_BUS,
+            DAEMON_PATH,
+            DAEMON_IFACE,
+            null,
+            (_src, res) => {
+                try {
+                    const proxy = Gio.DBusProxy.new_for_bus_finish(res);
+                    if (!this._menubarBox)
+                        return; // extension already disabled
+                    this._daemonProxy = proxy;
+                    const sigId = proxy.connect('g-signal', (_p, _sender, signalName) => {
+                        if (signalName === 'ApplicationsChanged')
+                            this._refreshAppsCache();
+                        else if (signalName === 'PlacesChanged')
+                            this._refreshPlacesCache();
+                    });
+                    this._daemonSigIds.push([proxy, sigId]);
+                    this._setAbsorbing(true);
+                    this._refreshAppsCache();
+                    this._refreshPlacesCache();
+                } catch (e) {
+                    console.warn(`top-menubar: failed to connect to ${DAEMON_BUS}: ${e.message}`);
+                }
+            }
+        );
+    }
 
-        const place = () => {
-            if (!a.has_allocation() || !item.has_allocation())
+    _disconnectDaemonProxy() {
+        for (const [obj, id] of this._daemonSigIds) {
+            try {
+                obj.disconnect(id);
+            } catch (_e) {}
+        }
+        this._daemonSigIds = [];
+        this._daemonProxy = null;
+    }
+
+    _teardownDaemon() {
+        if (this._daemonWatchId) {
+            Gio.bus_unwatch_name(this._daemonWatchId);
+            this._daemonWatchId = 0;
+        }
+        this._disconnectDaemonProxy();
+    }
+
+    _setAbsorbing(absorbing) {
+        if (!this._daemonProxy)
+            return;
+        try {
+            this._daemonProxy.call(
+                'SetAbsorbingShellMenus',
+                new GLib.Variant('(b)', [absorbing]),
+                Gio.DBusCallFlags.NONE,
+                -1,
+                null,
+                null
+            );
+        } catch (_e) {}
+    }
+
+    _refreshAppsCache(onDone = null) {
+        if (!this._daemonProxy)
+            return;
+        this._daemonProxy.call(
+            'GetApplicationsTree',
+            new GLib.Variant('(s)', [getCurrentLocale()]),
+            Gio.DBusCallFlags.NONE,
+            10000,
+            null,
+            (proxy, res) => {
+                try {
+                    const out = proxy.call_finish(res);
+                    const [jsonStr] = out.deep_unpack();
+                    this._appsCache = JSON.parse(jsonStr);
+                    if (this._appsBtn && !this._appsBtn.menu.isOpen) {
+                        const mon = Main.layoutManager.findMonitorForActor(this._appsBtn) ?? Main.layoutManager.primaryMonitor;
+                        this._rebuildApplicationsMenu(this._appsBtn.menu, mon?.height ?? 768);
+                    }
+                    if (onDone)
+                        onDone(this._appsCache);
+                } catch (e) {
+                    console.warn(`top-menubar: GetApplicationsTree error: ${e.message}`);
+                }
+            }
+        );
+    }
+
+    _refreshPlacesCache(onDone = null) {
+        if (!this._daemonProxy)
+            return;
+        this._daemonProxy.call(
+            'GetPlacesModel',
+            new GLib.Variant('(s)', [getCurrentLocale()]),
+            Gio.DBusCallFlags.NONE,
+            5000,
+            null,
+            (proxy, res) => {
+                try {
+                    const out = proxy.call_finish(res);
+                    const [jsonStr] = out.deep_unpack();
+                    this._placesCache = JSON.parse(jsonStr);
+                    if (this._favBtn && !this._favBtn.menu.isOpen)
+                        this._rebuildFavoritesMenu(this._favBtn.menu);
+                    if (onDone)
+                        onDone(this._placesCache);
+                } catch (e) {
+                    console.warn(`top-menubar: GetPlacesModel error: ${e.message}`);
+                }
+            }
+        );
+    }
+
+    _launchApp(desktopId, actionId = '') {
+        if (!this._daemonProxy)
+            return;
+        this._daemonProxy.call(
+            'LaunchApp',
+            new GLib.Variant('(ss)', [desktopId, actionId]),
+            Gio.DBusCallFlags.NONE,
+            -1,
+            null,
+            null
+        );
+    }
+
+    _openUri(uri) {
+        // If focused window is Ammonite Files with win.slot.open-location, navigate it directly
+        const slotOpen = this._resolve('win.slot.open-location');
+        if (slotOpen && (uri.startsWith('file://') || uri.startsWith('trash:') ||
+                uri.startsWith('computer:') || uri.startsWith('network:'))) {
+            try {
+                slotOpen.group.activate_action(slotOpen.name, new GLib.Variant('s', uri));
                 return;
-            const [px, py] = a.get_parent().get_transformed_position();
-            const ab = a.get_allocation_box();
-            const [cx] = item.get_transformed_position();
-            const [, by] = btn.get_transformed_position();
-            a.translation_x = Math.round(cx - (px + ab.x1 + ab.get_width()));
-            a.translation_y = Math.round(by - (py + ab.y1));
+            } catch (_e) {}
+        }
+        if (this._daemonProxy) {
+            this._daemonProxy.call(
+                'OpenUri',
+                new GLib.Variant('(s)', [uri]),
+                Gio.DBusCallFlags.NONE,
+                -1,
+                null,
+                null
+            );
+        } else {
+            try {
+                Gio.AppInfo.launch_default_for_uri(uri, null);
+            } catch (_e) {}
+        }
+    }
+
+    _callDaemonBool(method, arg = null) {
+        if (!this._daemonProxy)
+            return;
+        this._daemonProxy.call(
+            method,
+            arg !== null ? new GLib.Variant('(s)', [arg]) : null,
+            Gio.DBusCallFlags.NONE,
+            -1,
+            null,
+            null
+        );
+    }
+
+    // --- 0px Left-Edge & Aligned Popup Positioning ---
+
+    _pinLeftEdge(menu, button) {
+        menu.actor.add_style_class_name('top-menubar-left-menu');
+        menu.actor.add_style_class_name('top-menubar-popup');
+        const bp = menu._boxPointer;
+        if (!bp)
+            return;
+        const pin = () => {
+            if (!menu.isOpen || !bp.has_allocation())
+                return;
+            const mon = Main.layoutManager.findMonitorForActor(button) ?? Main.layoutManager.primaryMonitor;
+            const target = menu.box ?? bp.bin;
+            if (!target?.has_allocation?.())
+                return;
+            const [x] = target.get_transformed_position();
+            const dx = Math.floor(mon.x - x);
+            if (dx !== 0)
+                bp.translation_x += dx;
         };
-        const ids = [
-            [a, a.connect('notify::allocation', place)],
-            [shut, shut.connect('open-state-changed', (m, open) => {
-                if (!open)
-                    return;
-                place();
-                a.set_pivot_point(1, 0);
-                a.scale_x = 0;
-                a.ease({scale_x: 1, duration: 200, mode: Clutter.AnimationMode.EASE_OUT_QUAD});
-            })],
-        ];
-        this._powerFlyout = {a, saved, ids, menu};
+        bp.connect('notify::allocation', pin);
+        menu.connect('open-state-changed', (_m, open) => {
+            if (open) {
+                bp.translation_x = 0;
+                pin();
+            }
+        });
     }
 
-    _disablePowerFlyout() {
-        const f = this._powerFlyout;
-        if (!f)
+    _alignUnderButton(menu, button) {
+        menu.actor.add_style_class_name('top-menubar-popup');
+        const bp = menu._boxPointer;
+        if (!bp)
             return;
-        for (const [obj, id] of f.ids)
-            obj.disconnect(id);
-        const a = f.a;
-        a.remove_all_transitions();
-        a.scale_x = 1;
-        a.translation_x = 0;
-        a.translation_y = 0;
-        a.remove_style_class_name('top-menubar-power-flyout');
-        a.get_parent()?.remove_child(a);
-        f.saved.parent.add_child(a);
-        a.x_align = f.saved.xAlign;
-        a.y_align = f.saved.yAlign;
-        for (const c of f.saved.constraints)
-            a.add_constraint(c);
-        this._powerFlyout = null;
+        const align = () => {
+            if (!menu.isOpen || !bp.has_allocation() || !button.has_allocation())
+                return;
+            const mon = Main.layoutManager.findMonitorForActor(button) ?? Main.layoutManager.primaryMonitor;
+            const target = menu.box ?? bp.bin;
+            if (!target?.has_allocation?.())
+                return;
+            const [btnX] = button.get_transformed_position();
+            const [x] = target.get_transformed_position();
+            const [w] = target.get_transformed_size();
+            const desiredX = Math.max(mon.x, Math.min(btnX, mon.x + mon.width - w));
+            const dx = Math.round(desiredX - x);
+            if (dx !== 0)
+                bp.translation_x += dx;
+        };
+        bp.connect('notify::allocation', align);
+        menu.connect('open-state-changed', (_m, open) => {
+            if (open) {
+                bp.translation_x = 0;
+                align();
+            }
+        });
     }
 
-    _disableSysColumn() {
-        const row = this._sysCol;
-        if (!row)
+    // --- Favorites Button (Ammonite shell icon at 0px, 0px) ---
+
+    _createFavoritesButton() {
+        const btn = new PanelMenu.Button(0.0, 'Favorites', false);
+        btn.add_style_class_name('top-menubar-favorites-btn');
+        btn.accessible_role = Atk.Role.MENU;
+        btn.accessible_name = 'Favorites';
+
+        const icon = new St.Icon({
+            icon_name: 'com.webaugur.Ammonite',
+            fallback_icon_name: 'com.webaugur.Ammonite-symbolic',
+            icon_size: 18,
+            style_class: 'top-menubar-ammonite-icon',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        btn.add_child(icon);
+
+        this._pinLeftEdge(btn.menu, btn);
+        this._rebuildFavoritesMenu(btn.menu);
+        btn.menu.connect('open-state-changed', (_m, open) => {
+            if (!open)
+                return;
+            const mon = Main.layoutManager.findMonitorForActor(btn) ?? Main.layoutManager.primaryMonitor;
+            configureMenuScrolling(btn.menu, Math.max(300, Math.floor(mon.height * 0.82)));
+            this._rebuildFavoritesMenu(btn.menu);
+            this._refreshPlacesCache();
+        });
+        return btn;
+    }
+
+    _makeIconMenuItem(label, iconName, fallbackIcon, onActivate, tooltip = '') {
+        const item = new PopupMenu.PopupMenuItem(label);
+        item.add_style_class_name('top-menubar-item');
+        item.accessible_role = Atk.Role.MENU_ITEM;
+        item.accessible_name = tooltip ? `${label} — ${tooltip}` : label;
+        const icon = makeIcon(iconName, fallbackIcon, 16);
+        item.insert_child_at_index(icon, 1);
+        item.connect('activate', onActivate);
+        return item;
+    }
+
+    _rebuildFavoritesMenu(menu) {
+        menu.removeAll();
+
+        // 1. Absorbed Go navigation actions when Ammonite Files is focused
+        const back = this._resolve('win.slot.back');
+        const fwd = this._resolve('win.slot.forward');
+        const up = this._resolve('win.slot.up');
+        if (back || fwd || up) {
+            for (const [lbl, iconName, resolved] of [
+                ['Back', 'go-previous-symbolic', back],
+                ['Forward', 'go-next-symbolic', fwd],
+                ['Open Parent', 'go-up-symbolic', up],
+            ]) {
+                if (!resolved)
+                    continue;
+                const mi = this._makeIconMenuItem(lbl, iconName, 'go-next-symbolic', () => {
+                    resolved.group.activate_action(resolved.name, null);
+                });
+                mi.setSensitive(resolved.group.get_action_enabled(resolved.name));
+                menu.addMenuItem(mi);
+            }
+            menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        }
+
+        const model = this._placesCache;
+        if (!model) {
+            const loading = new PopupMenu.PopupMenuItem('Loading Favorites…');
+            loading.setSensitive(false);
+            menu.addMenuItem(loading);
+            this._refreshPlacesCache(() => {
+                if (menu.isOpen)
+                    this._rebuildFavoritesMenu(menu);
+            });
             return;
-        this._disablePowerFlyout();
-        const qs = Main.panel.statusArea.quickSettings;
-        const item = qs._system._systemItem;
-        const menu = qs.menu;
-        const grid = menu._grid;
-        const box = menu.box;
-        const index = box.get_children().indexOf(row);
-        row.remove_child(grid);
-        row.remove_child(item);
-        box.remove_child(row);
-        box.insert_child_at_index(grid, index);
-        row.destroy();
-        item.remove_style_class_name('top-menubar-sys-column');
-        item.child.vertical = false;
-        item.x_expand = this._sysSaved.xExpand;
-        item.y_align = this._sysSaved.yAlign;
-        const sib = this._sysSaved.sibling;
-        if (sib && sib.get_parent() === grid)
-            grid.insert_child_below(item, sib);
-        else
-            grid.insert_child_at_index(item, 1);
-        menu._grid.layout_manager.child_set_property(grid, item, 'column-span', 2);
-        this._sysCol = null;
-        this._sysSaved = null;
+        }
+
+        // 2. Special Places (Home, Desktop, Documents, Downloads, Music, Pictures, Videos, Trash)
+        for (const place of model.special ?? []) {
+            menu.addMenuItem(this._makeIconMenuItem(
+                place.name,
+                place.icon,
+                'folder',
+                () => this._openUri(place.uri)
+            ));
+        }
+
+        // 3. GTK Bookmarks
+        if (model.bookmarks?.length > 0) {
+            menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+            for (const bm of model.bookmarks) {
+                menu.addMenuItem(this._makeIconMenuItem(
+                    bm.name,
+                    bm.icon,
+                    'folder',
+                    () => this._openUri(bm.uri)
+                ));
+            }
+        }
+
+        // 4. Mounted Volumes & Network Shares (with inline unmount/eject button)
+        if (model.mounts?.length > 0) {
+            menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+            for (const mnt of model.mounts) {
+                const mi = this._makeIconMenuItem(
+                    mnt.name,
+                    mnt.icon,
+                    'drive-removable-media',
+                    () => this._openUri(mnt.uri)
+                );
+                if (mnt.can_eject || mnt.can_unmount) {
+                    const ejectBtn = new St.Button({
+                        style_class: 'top-menubar-eject-btn',
+                        accessible_name: mnt.can_eject ? `Eject ${mnt.name}` : `Unmount ${mnt.name}`,
+                        y_align: Clutter.ActorAlign.CENTER,
+                        x_expand: true,
+                        x_align: Clutter.ActorAlign.END,
+                        child: new St.Icon({
+                            icon_name: 'media-eject-symbolic',
+                            icon_size: 14,
+                        }),
+                    });
+                    ejectBtn.connect('clicked', () => {
+                        this._callDaemonBool(mnt.can_eject ? 'EjectMount' : 'UnmountMount', mnt.mount_path);
+                        menu.close();
+                    });
+                    mi.add_child(ejectBtn);
+                }
+                menu.addMenuItem(mi);
+            }
+        }
+
+        // 5. Computer & Network
+        if (model.network?.length > 0) {
+            menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+            for (const net of model.network) {
+                menu.addMenuItem(this._makeIconMenuItem(
+                    net.name,
+                    net.icon,
+                    'network-workgroup',
+                    () => this._openUri(net.uri)
+                ));
+            }
+        }
+
+        // 6. Recent Documents (instant open from pre-parsed mtime-cached daemon list)
+        menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        const recentSub = new PopupMenu.PopupSubMenuMenuItem('Recent Documents', true);
+        recentSub.icon.icon_name = 'document-open-recent-symbolic';
+        recentSub.add_style_class_name('top-menubar-item');
+        recentSub.accessible_role = Atk.Role.MENU;
+        recentSub.accessible_name = 'Recent Documents';
+        const recentItems = model.recent ?? [];
+        if (recentItems.length === 0) {
+            const empty = new PopupMenu.PopupMenuItem('No Recent Documents');
+            empty.setSensitive(false);
+            recentSub.menu.addMenuItem(empty);
+        } else {
+            for (const rec of recentItems) {
+                recentSub.menu.addMenuItem(this._makeIconMenuItem(
+                    rec.name,
+                    'text-x-generic-symbolic',
+                    'text-x-generic-symbolic',
+                    () => this._openUri(rec.uri)
+                ));
+            }
+            recentSub.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+            recentSub.menu.addMenuItem(this._makeIconMenuItem(
+                'Clear Recent Documents',
+                'edit-clear-all-symbolic',
+                'edit-clear-symbolic',
+                () => this._callDaemonBool('ClearRecent')
+            ));
+        }
+        configureMenuScrolling(recentSub.menu, 360);
+        menu.addMenuItem(recentSub);
     }
 
+    // --- Applications Button (flush 0px left popup, wheel-scrollable submenus) ---
 
-    // Remove the system buttons row from quick settings and replace the
-    // panel's power indicator icon with a real power button whose menu
-    // mirrors the stock power submenu (same translated labels and actions).
+    _createApplicationsButton() {
+        const btn = new PanelMenu.Button(0.0, 'Applications', false);
+        btn.add_style_class_name('top-menubar-apps-btn');
+        btn.accessible_role = Atk.Role.MENU;
+        btn.accessible_name = 'Applications';
+        btn.add_child(new St.Label({
+            text: 'Applications',
+            y_align: Clutter.ActorAlign.CENTER,
+        }));
+
+        this._pinLeftEdge(btn.menu, btn);
+        this._rebuildApplicationsMenu(btn.menu, 768);
+        btn.menu.connect('open-state-changed', (_m, open) => {
+            if (!open)
+                return;
+            const mon = Main.layoutManager.findMonitorForActor(btn) ?? Main.layoutManager.primaryMonitor;
+            configureMenuScrolling(btn.menu, Math.max(300, Math.floor(mon.height * 0.82)));
+            this._rebuildApplicationsMenu(btn.menu, mon.height);
+        });
+        return btn;
+    }
+
+    _rebuildApplicationsMenu(menu, monHeight) {
+        menu.removeAll();
+        const tree = this._appsCache;
+        if (!tree) {
+            const loading = new PopupMenu.PopupMenuItem('Loading Applications…');
+            loading.setSensitive(false);
+            menu.addMenuItem(loading);
+            this._refreshAppsCache(() => {
+                if (menu.isOpen)
+                    this._rebuildApplicationsMenu(menu, monHeight);
+            });
+            return;
+        }
+
+        const subMaxH = Math.max(240, Math.floor(monHeight * 0.65));
+        for (const cat of tree.categories ?? []) {
+            const catItem = new PopupMenu.PopupSubMenuMenuItem(cat.name, true);
+            catItem.icon.icon_name = cat.icon;
+            catItem.icon.icon_size = 16;
+            catItem.add_style_class_name('top-menubar-item');
+            catItem.accessible_role = Atk.Role.MENU;
+            catItem.accessible_name = cat.name;
+
+            for (const app of cat.apps ?? []) {
+                const appMi = this._makeIconMenuItem(
+                    app.name,
+                    app.icon,
+                    'application-x-executable',
+                    () => this._launchApp(app.desktop_id, ''),
+                    app.comment
+                );
+                catItem.menu.addMenuItem(appMi);
+            }
+            configureMenuScrolling(catItem.menu, subMaxH);
+            menu.addMenuItem(catItem);
+        }
+    }
+
+    // --- Power Button (preserved from 2.0, flush right edge) ---
+
     _enablePowerButton() {
         const qs = Main.panel.statusArea.quickSettings;
         const sys = qs?._system;
@@ -252,13 +748,11 @@ export default class TopMenubarExtension extends Extension {
                 btn.menu.addMenuItem(mi);
             }
         };
-        btn.menu.connect('open-state-changed', (m, open) => {
+        btn.menu.connect('open-state-changed', (_m, open) => {
             if (open)
                 rebuild();
         });
         rebuild();
-        // Pin the menu's right edge to the monitor's right edge (zero gap),
-        // whatever inset the boxpointer/theme leaves.
         btn.menu.actor.add_style_class_name('top-menubar-power-menu');
         const bp = btn.menu._boxPointer;
         if (bp) {
@@ -266,8 +760,6 @@ export default class TopMenubarExtension extends Extension {
                 if (!btn.menu.isOpen || !bp.has_allocation())
                     return;
                 const mon = Main.layoutManager.findMonitorForActor(btn) ?? Main.layoutManager.primaryMonitor;
-                // Measure the visible menu (bp.bin child), not the boxpointer
-                // frame, and use the floor so no wallpaper pixel shows.
                 const target = btn.menu.box ?? bp.bin;
                 const [x] = target.get_transformed_position();
                 const [w] = target.get_transformed_size();
@@ -276,7 +768,7 @@ export default class TopMenubarExtension extends Extension {
                     bp.translation_x += dx;
             };
             bp.connect('notify::allocation', pin);
-            btn.menu.connect('open-state-changed', (m, open) => {
+            btn.menu.connect('open-state-changed', (_m, open) => {
                 if (open)
                     pin();
             });
@@ -291,37 +783,15 @@ export default class TopMenubarExtension extends Extension {
             return;
         this._powerBtn.destroy();
         this._powerBtn = null;
-        const sys = Main.panel.statusArea.quickSettings._system;
-        sys._systemItem.visible = this._pbSaved.itemVisible;
-        sys.visible = this._pbSaved.sysVisible;
+        const sys = Main.panel.statusArea.quickSettings?._system;
+        if (sys && this._pbSaved) {
+            sys._systemItem.visible = this._pbSaved.itemVisible;
+            sys.visible = this._pbSaved.sysVisible;
+        }
         this._pbSaved = null;
     }
 
-    disable() {
-        this._disablePowerButton();
-        if (this._extStateId) {
-            Main.extensionManager.disconnect(this._extStateId);
-            this._extStateId = 0;
-        }
-        this._unadopt();
-        const clock = Main.panel.statusArea.dateMenu?.container;
-        if (this._clockMoved && clock?.get_parent() === Main.panel._rightBox) {
-            Main.panel._rightBox.remove_child(clock);
-            Main.panel._centerBox.insert_child_at_index(clock, 0);
-        }
-        this._clockMoved = false;
-        if (this._focusId) {
-            global.display.disconnect(this._focusId);
-            this._focusId = 0;
-        }
-        if (this._nameId) {
-            Gio.bus_unown_name(this._nameId);
-            this._nameId = 0;
-        }
-        this._clear();
-        this._box?.destroy();
-        this._box = null;
-    }
+    // --- Focused GTK App Menus (org.gtk.Menus / org.gtk.Actions) ---
 
     _target(win) {
         if (!win)
@@ -360,9 +830,9 @@ export default class TopMenubarExtension extends Extension {
                 continue;
             for (const sig of ['action-added', 'action-removed', 'action-enabled-changed', 'action-state-changed'])
                 this._watch(g, sig, () => this._queueRender());
-            g.list_actions(); // kicks off the async org.gtk.Actions.DescribeAll
+            g.list_actions();
         }
-        this._menu.get_n_items(); // kicks off the org.gtk.Menus.Start subscription
+        this._menu.get_n_items();
         this._render();
     }
 
@@ -388,8 +858,10 @@ export default class TopMenubarExtension extends Extension {
         for (const [obj, id] of this._subHandlers ?? [])
             obj.disconnect(id);
         this._subHandlers = [];
-        for (const b of this._buttons)
+        for (const b of this._buttons) {
+            Main.panel.menuManager.removeMenu(b.menu);
             b.destroy();
+        }
         this._buttons = [];
     }
 
@@ -398,14 +870,12 @@ export default class TopMenubarExtension extends Extension {
             return;
         this._renderId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
             this._renderId = 0;
-            // Do not tear down a menu while the user has it open.
             if (!this._buttons.some(b => b.menu.isOpen))
                 this._render();
             return GLib.SOURCE_REMOVE;
         });
     }
 
-    // Resolve "app.foo" / "win.foo" (GTK's two exported prefixes) to a group.
     _resolve(action) {
         if (!action || !this._groups)
             return null;
@@ -418,7 +888,7 @@ export default class TopMenubarExtension extends Extension {
     }
 
     _render() {
-        if (!this._menu || !this._box)
+        if (!this._menu || !this._appMenusBox)
             return;
         this._destroyButtons();
         const n = this._menu.get_n_items();
@@ -428,14 +898,20 @@ export default class TopMenubarExtension extends Extension {
                 continue;
             const label = stripMnemonic(attr(this._menu, i, 'label', 's')?.unpack());
             const button = new PanelMenu.Button(0.0, label, false);
+            button.accessible_role = Atk.Role.MENU;
+            button.accessible_name = label;
             button.add_child(new St.Label({text: label, y_align: Clutter.ActorAlign.CENTER}));
             this._subHandlers.push([sub, sub.connect('items-changed', () => this._queueRender())]);
+            this._alignUnderButton(button.menu, button);
             this._fill(button.menu, sub);
-            button.menu.connect('open-state-changed', (menu, open) => {
-                if (open)
+            button.menu.connect('open-state-changed', (_menu, open) => {
+                if (open) {
+                    const mon = Main.layoutManager.findMonitorForActor(button) ?? Main.layoutManager.primaryMonitor;
+                    configureMenuScrolling(button.menu, Math.max(300, Math.floor(mon.height * 0.82)));
                     this._fill(button.menu, sub);
+                }
             });
-            this._box.add_child(button.container);
+            this._appMenusBox.add_child(button.container);
             Main.panel.menuManager.addMenu(button.menu);
             this._buttons.push(button);
         }
@@ -462,7 +938,10 @@ export default class TopMenubarExtension extends Extension {
             const sub = model.get_item_link(i, 'submenu');
             if (sub) {
                 const item = new PopupMenu.PopupSubMenuMenuItem(label);
+                item.accessible_role = Atk.Role.MENU;
+                item.accessible_name = label;
                 this._fillSection(item.menu, sub, true);
+                configureMenuScrolling(item.menu, 420);
                 menu.addMenuItem(item);
                 addedAny = true;
                 continue;
@@ -470,6 +949,8 @@ export default class TopMenubarExtension extends Extension {
             const action = attr(model, i, 'action', 's')?.unpack();
             const target = attr(model, i, 'target');
             const item = new PopupMenu.PopupMenuItem(label);
+            item.accessible_role = Atk.Role.MENU_ITEM;
+            item.accessible_name = label;
             const r = this._resolve(action);
             if (!r) {
                 item.setSensitive(false);
@@ -482,7 +963,6 @@ export default class TopMenubarExtension extends Extension {
                     item.setOrnament(state.get_boolean() ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.NONE);
                 item.connect('activate', () => {
                     const ptype = r.group.get_action_parameter_type(r.name);
-                    // Stateless or boolean-toggle actions take no parameter; radio items pass their target.
                     r.group.activate_action(r.name, ptype ? target : null);
                 });
             }

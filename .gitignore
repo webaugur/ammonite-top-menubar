@@ -1,2 +1,3 @@
 *.zip
 packaging/out/
+daemon/target/

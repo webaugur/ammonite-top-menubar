@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Build the ammonite-top-menubar .deb (formerly gnome-shell-extension-top-menubar) (Architecture: all): the
-# top-menubar@webaugur.com GNOME Shell 50 extension, installed system-wide in
-# /usr/share/gnome-shell/extensions/.
+# Build the ammonite-top-menubar .deb (Architecture: amd64):
+# - top-menubar@webaugur.com GNOME Shell 50 extension (/usr/share/gnome-shell/extensions/)
+# - ammonite-menubar-daemon Rust D-Bus backend (/usr/bin/ammonite-menubar-daemon)
+# - D-Bus activation service + systemd user unit
 # Usage: packaging/build-deb.sh [outdir]   (default: packaging/out)
 # Needs no root (dpkg-deb --root-owner-group). Installs nothing.
 set -euo pipefail
@@ -12,9 +13,9 @@ PKG=ammonite-top-menubar
 OLD=gnome-shell-extension-top-menubar
 UUID=top-menubar@webaugur.com
 SRC="$REPO/extension"
-# Version comes from metadata.json "version" (integer) -> <ver>.0-1 unless overridden.
-META_VER="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$SRC/metadata.json")"
-DEBVER="${TOPMENUBAR_DEBVER:-$META_VER.0-1}"
+DAEMON="$REPO/daemon"
+ARCH="$(dpkg --print-architecture)"
+DEBVER="${TOPMENUBAR_DEBVER:-2.1-1}"
 EXTDIR=/usr/share/gnome-shell/extensions/$UUID
 ROOT="${TMPDIR:-/tmp}/$PKG-root"
 
@@ -24,17 +25,30 @@ done
 python3 -m json.tool "$SRC/metadata.json" >/dev/null
 [ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["uuid"])' "$SRC/metadata.json")" = "$UUID" ] \
   || { echo "ERROR: metadata.json uuid is not $UUID" >&2; exit 1; }
-# (extension.js is an ES module; node --check not applicable)
+
+# Build release Rust daemon binary
+( cd "$DAEMON" && cargo build --release )
+BIN="$DAEMON/target/release/ammonite-menubar-daemon"
+[ -x "$BIN" ] || { echo "ERROR: missing compiled daemon binary $BIN" >&2; exit 1; }
 
 rm -rf "$ROOT"
-mkdir -p "$ROOT/DEBIAN" "$ROOT$EXTDIR" "$ROOT/usr/share/doc/$PKG"
+mkdir -p "$ROOT/DEBIAN" \
+  "$ROOT$EXTDIR" \
+  "$ROOT/usr/bin" \
+  "$ROOT/usr/share/dbus-1/services" \
+  "$ROOT/usr/lib/systemd/user" \
+  "$ROOT/usr/share/doc/$PKG"
+
 install -m 644 "$SRC/metadata.json" "$SRC/extension.js" "$SRC/stylesheet.css" "$ROOT$EXTDIR/"
+install -m 755 "$BIN" "$ROOT/usr/bin/ammonite-menubar-daemon"
+install -m 644 "$DAEMON/data/com.webaugur.AmmoniteMenubar.service" "$ROOT/usr/share/dbus-1/services/"
+install -m 644 "$DAEMON/data/ammonite-menubar-daemon.service" "$ROOT/usr/lib/systemd/user/"
 
 cat > "$ROOT/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
 if [ "$1" = configure ]; then
-  echo "top-menubar: enable per user with: gnome-extensions enable top-menubar@webaugur.com (Wayland needs one logout/login first)"
+  echo "ammonite-top-menubar: extension and ammonite-menubar-daemon installed (log out/in on Wayland to load updated Shell extension)"
 fi
 exit 0
 EOF
@@ -57,48 +71,51 @@ License: GPL-3.0-or-later
  On Debian and Ubuntu systems the full text of the GNU General Public
  License version 3 can be found in /usr/share/common-licenses/GPL-3.
 EOF
+
 cat > "$ROOT/usr/share/doc/$PKG/changelog.Debian" <<EOF
 $PKG ($DEBVER) stable; urgency=medium
 
-  * Renamed package to ammonite-top-menubar (replaces/conflicts/provides
-    gnome-shell-extension-top-menubar). Packages the
-    top-menubar@webaugur.com extension for GNOME Shell 50 (docks the
-    focused GTK application's org.gtk.Menus menubar in the top panel and owns
-    com.webaugur.TopMenubar on the session bus) system-wide, so it can be
-    pulled in by ammonite-shell-all.
+  * Phase 1 of webaugur/ammonite-top-menubar#1:
+    - Added shared Rust D-Bus backend (ammonite-menubar-daemon) serving
+      localized XDG Applications, Places/Favorites, mtime-cached instant
+      Recent Documents, and AbsorbingShellMenus state.
+    - Integrated Favorites (Ammonite shell icon at 0px, 0px) and Applications
+      directly into top-menubar@webaugur.com with 0px left-edge clickable
+      popups, aligned menu layout, mouse-wheel/touchpad scrolling, and
+      unified Atk.Role.MENU_BAR accessibility tree.
+    - Absorbed ammonite-shell Go/Places functionality with conditional hiding.
 
  -- David L Norris <dave@webaugur.com>  $(date -R)
 EOF
 gzip -9n -f "$ROOT/usr/share/doc/$PKG/changelog.Debian"
 
 find "$ROOT/usr" -type d -exec chmod 755 {} +
-find "$ROOT/usr" -type f -exec chmod 644 {} +
+find "$ROOT/usr/share" "$ROOT/usr/lib" -type f -exec chmod 644 {} +
+chmod 755 "$ROOT/usr/bin/ammonite-menubar-daemon"
 ( cd "$ROOT" && find usr -type f -print0 | LC_ALL=C sort -z | xargs -0 md5sum > DEBIAN/md5sums )
 
 SIZE="$(du -ks "$ROOT/usr" | cut -f1)"
 cat > "$ROOT/DEBIAN/control" <<EOF
 Package: $PKG
 Version: $DEBVER
-Architecture: all
+Architecture: $ARCH
 Maintainer: David L Norris <dave@webaugur.com>
 Installed-Size: $SIZE
-Depends: gnome-shell (>= 50)
+Depends: gnome-shell (>= 50), libc6
 Replaces: $OLD
 Conflicts: $OLD
 Provides: $OLD
 Section: gnome
 Priority: optional
 Homepage: https://github.com/webaugur/ammonite-top-menubar
-Description: Ammonite Top Menubar: shell extension showing the focused app's menubar in the top panel
- top-menubar@webaugur.com docks the focused GTK application's exported
- menubar (org.gtk.Menus / org.gtk.Actions) in the top panel, right after
- Activities, like the classic GNOME 2 / macOS global menu. While enabled it
- owns com.webaugur.TopMenubar on the session bus so applications such as
- Ammonite can hide their in-window menu bar.
+Description: Ammonite Top Menubar: unified Applications, Favorites, and global app menus
+ top-menubar@webaugur.com integrates the Ammonite Favorites (Places) icon at
+ 0px left, Applications menu, and the focused GTK application's exported
+ menubar (org.gtk.Menus / org.gtk.Actions) on a shared Rust D-Bus backend
+ (ammonite-menubar-daemon).
 EOF
 
 mkdir -p "$OUT"
-DEB="$OUT/${PKG}_${DEBVER}_all.deb"
-SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$REPO" log -1 --format=%ct)}" \
-  dpkg-deb --root-owner-group -Zxz --build "$ROOT" "$DEB" >/dev/null
+DEB="$OUT/${PKG}_${DEBVER}_${ARCH}.deb"
+dpkg-deb --root-owner-group --build "$ROOT" "$DEB" >/dev/null
 echo "Built: $DEB"

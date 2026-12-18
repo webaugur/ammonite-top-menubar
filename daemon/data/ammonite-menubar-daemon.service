@@ -1,0 +1,14 @@
+[Unit]
+Description=Ammonite Top Menubar D-Bus Backend (Applications & Places)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=com.webaugur.AmmoniteMenubar
+ExecStart=/usr/bin/ammonite-menubar-daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

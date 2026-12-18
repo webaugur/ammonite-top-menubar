@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=com.webaugur.AmmoniteMenubar
+Exec=/usr/bin/ammonite-menubar-daemon
+SystemdService=ammonite-menubar-daemon.service
