@@ -1,10 +1,10 @@
 {
   "uuid": "top-menubar@webaugur.com",
-  "name": "Top Panel Menubar",
+  "name": "Ammonite Top Menubar",
   "description": "Shows the focused GTK application's exported menubar (org.gtk.Menus / org.gtk.Actions) in the top panel. Owns com.webaugur.TopMenubar on the session bus while enabled so apps can hide their in-window menu bars.",
   "shell-version": [
     "50"
   ],
-  "url": "https://github.com/webaugur/gnome-top-menubar",
+  "url": "https://github.com/webaugur/ammonite-top-menubar",
   "version": 2
 }

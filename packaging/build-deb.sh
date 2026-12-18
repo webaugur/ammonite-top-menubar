@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the gnome-shell-extension-top-menubar .deb (Architecture: all): the
+# Build the ammonite-top-menubar .deb (formerly gnome-shell-extension-top-menubar) (Architecture: all): the
 # top-menubar@webaugur.com GNOME Shell 50 extension, installed system-wide in
 # /usr/share/gnome-shell/extensions/.
 # Usage: packaging/build-deb.sh [outdir]   (default: packaging/out)
@@ -8,7 +8,8 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="${1:-$REPO/packaging/out}"
-PKG=gnome-shell-extension-top-menubar
+PKG=ammonite-top-menubar
+OLD=gnome-shell-extension-top-menubar
 UUID=top-menubar@webaugur.com
 SRC="$REPO/extension"
 # Version comes from metadata.json "version" (integer) -> <ver>.0-1 unless overridden.
@@ -42,8 +43,8 @@ sh -n "$ROOT/DEBIAN/postinst"
 
 cat > "$ROOT/usr/share/doc/$PKG/copyright" <<'EOF'
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
-Upstream-Name: gnome-top-menubar
-Source: https://github.com/webaugur/gnome-top-menubar
+Upstream-Name: ammonite-top-menubar
+Source: https://github.com/webaugur/ammonite-top-menubar
 
 Files: *
 Copyright: 2026 David L Norris <dave@webaugur.com>
@@ -59,7 +60,9 @@ EOF
 cat > "$ROOT/usr/share/doc/$PKG/changelog.Debian" <<EOF
 $PKG ($DEBVER) stable; urgency=medium
 
-  * Package the top-menubar@webaugur.com GNOME Shell 50 extension (docks the
+  * Renamed package to ammonite-top-menubar (replaces/conflicts/provides
+    gnome-shell-extension-top-menubar). Packages the
+    top-menubar@webaugur.com extension for GNOME Shell 50 (docks the
     focused GTK application's org.gtk.Menus menubar in the top panel and owns
     com.webaugur.TopMenubar on the session bus) system-wide, so it can be
     pulled in by ammonite-shell-all.
@@ -80,10 +83,13 @@ Architecture: all
 Maintainer: David L Norris <dave@webaugur.com>
 Installed-Size: $SIZE
 Depends: gnome-shell (>= 50)
+Replaces: $OLD
+Conflicts: $OLD
+Provides: $OLD
 Section: gnome
 Priority: optional
-Homepage: https://github.com/webaugur/gnome-top-menubar
-Description: GNOME Shell extension showing the focused app's menubar in the top panel
+Homepage: https://github.com/webaugur/ammonite-top-menubar
+Description: Ammonite Top Menubar: shell extension showing the focused app's menubar in the top panel
  top-menubar@webaugur.com docks the focused GTK application's exported
  menubar (org.gtk.Menus / org.gtk.Actions) in the top panel, right after
  Activities, like the classic GNOME 2 / macOS global menu. While enabled it
