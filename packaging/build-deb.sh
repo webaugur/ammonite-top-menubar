@@ -15,7 +15,7 @@ UUID=top-menubar@webaugur.com
 SRC="$REPO/extension"
 DAEMON="$REPO/daemon"
 ARCH="$(dpkg --print-architecture)"
-DEBVER="${TOPMENUBAR_DEBVER:-2.2-2}"
+DEBVER="${TOPMENUBAR_DEBVER:-2.2-3}"
 EXTDIR=/usr/share/gnome-shell/extensions/$UUID
 ROOT="${TMPDIR:-/tmp}/$PKG-root"
 
@@ -74,6 +74,11 @@ EOF
 
 cat > "$ROOT/usr/share/doc/$PKG/changelog.Debian" <<EOF
 $PKG ($DEBVER) stable; urgency=medium
+
+  * 2.2-3: the Power menu is clickable in the extreme upper-right corner pixel
+    (David t798u). A cursor slammed into that corner is clamped to the right
+    boundary (x == monitor width), which falls through to the stage; a stage
+    button-press handler now toggles the Power menu for primary clicks there.
 
   * 2.2-2: classic cascading flyout submenus (David: menus should disclose on
     hover and expand to the right, not into an inline accordion):

@@ -1085,6 +1085,10 @@ export default class TopMenubarExtension extends Extension {
     }
 
     disable() {
+        if (this._cornerClickId) {
+            global.stage.disconnect(this._cornerClickId);
+            this._cornerClickId = 0;
+        }
         this._removeFlyoutKeyHandler();
         this._closeAllFlyouts();
         this._restorePins();
@@ -1916,6 +1920,28 @@ export default class TopMenubarExtension extends Extension {
         this._enablePowerProfileButton();
         this._enableDisplayModeButton();
         this._enablePowerButton();
+        // 2.2-3: a cursor slammed into the top-right corner is clamped to x == monitor width,
+        // one pixel past the stage, so the click falls through to Meta.Stage instead of the
+        // Power button. Catch those primary clicks on the stage and toggle the Power menu.
+        this._cornerClickId = global.stage.connect('button-press-event', (_stage, event) => {
+            if (event.get_button() !== Clutter.BUTTON_PRIMARY)
+                return Clutter.EVENT_PROPAGATE;
+            const btn = this._powerBtn;
+            if (!btn || !btn.visible || !btn.menu || Main.overview.visible)
+                return Clutter.EVENT_PROPAGATE;
+            const [x, y] = event.get_coords();
+            const mon = Main.layoutManager.primaryMonitor;
+            const ph = Math.max(Main.panel.height || 32, 24);
+            if (mon && x >= mon.x + mon.width - 2 && x <= mon.x + mon.width + 1 &&
+                y >= mon.y && y < mon.y + ph) {
+                const src = event.get_source();
+                if (src && (src === btn || btn.contains(src)))
+                    return Clutter.EVENT_PROPAGATE;
+                btn.menu.toggle();
+                return Clutter.EVENT_STOP;
+            }
+            return Clutter.EVENT_PROPAGATE;
+        });
         this._syncAudioNannyIntegration();
         this._arrangeRightBox();
 
