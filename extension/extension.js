@@ -56,8 +56,9 @@ function attachWheelScroll(scrollView) {
     if (!scrollView || scrollView._topMenubarWheelBound)
         return;
     scrollView._topMenubarWheelBound = true;
-    scrollView.enable_mouse_scrolling = true;
-    scrollView.connect('scroll-event', (_actor, event) => {
+
+    scrollView.enable_mouse_scrolling = false;
+    const onScroll = (_actor, event) => {
         const vadj = scrollView.vadjustment ?? scrollView.get_vscroll_bar?.()?.adjustment;
         if (!vadj)
             return Clutter.EVENT_PROPAGATE;
@@ -75,23 +76,130 @@ function attachWheelScroll(scrollView) {
             return Clutter.EVENT_PROPAGATE;
         }
         const maxVal = Math.max(0, vadj.upper - vadj.page_size);
+        // Not scrollable itself: let a parent scroll view handle the wheel.
         if (maxVal <= 0)
-            return Clutter.EVENT_STOP;
+            return Clutter.EVENT_PROPAGATE;
         const next = Math.max(0, Math.min(maxVal, vadj.value + delta));
         vadj.value = next;
         return Clutter.EVENT_STOP;
+    };
+    // Capture so wheel/touchpad events delivered to child menu items are handled
+    // here and never reach the parent menu.
+    scrollView.connect('scroll-event', (actor, event) => {
+        return onScroll(actor, event);
+    });
+    scrollView.connect('captured-event', (actor, event) => {
+        if (event.type() !== Clutter.EventType.SCROLL)
+            return Clutter.EVENT_PROPAGATE;
+        // Ancestor scroll views see captured-event before nested ones. If the
+        // pointer is over a nested scroll view that can still scroll, leave the
+        // event for that submenu instead of scrolling the parent.
+        let a = event.get_source();
+        try {
+            const [ex, ey] = event.get_coords();
+            const picked = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE, ex, ey);
+            if (picked)
+                a = picked;
+        } catch (e) {}
+        while (a && a !== scrollView) {
+            if (a instanceof St.ScrollView) {
+                const inner = a.vadjustment ?? a.get_vscroll_bar?.()?.adjustment;
+                if (inner && inner.upper > inner.page_size + 1)
+                    return Clutter.EVENT_PROPAGATE;
+            }
+            a = a.get_parent();
+        }
+        return onScroll(actor, event);
     });
 }
 
+// Top-level PopupMenu is a BoxPointer whose bin holds menu.box directly: there
+// is no St.ScrollView, so a Favorites/Applications menu taller than the screen
+// could not scroll at all. Wrap menu.box in one, once.
+function ensureTopLevelScrollView(menu) {
+    if (menu._tmScrollView)
+        return menu._tmScrollView;
+    const box = menu?.box;
+    const bin = box?.get_parent?.();
+    if (!box || !bin)
+        return null;
+    if (bin instanceof St.ScrollView)
+        return bin;
+    const sv = new St.ScrollView({
+        style_class: 'top-menubar-scroll',
+        hscrollbar_policy: St.PolicyType.NEVER,
+        vscrollbar_policy: St.PolicyType.AUTOMATIC,
+        overlay_scrollbars: true,
+        enable_mouse_scrolling: true,
+        reactive: true,
+    });
+    bin.set_child(null);
+    sv.set_child(box);
+    bin.set_child(sv);
+    menu._tmScrollView = sv;
+    return sv;
+}
+
 function configureMenuScrolling(menu, maxHeightPx) {
-    const scrollView = menu?.actor?._scrollView ?? menu?.box?.get_parent?.();
+    let scrollView = null;
+    if (menu?.actor instanceof St.ScrollView)
+        scrollView = menu.actor;
+    else if (menu?.box?.get_parent?.() instanceof St.ScrollView)
+        scrollView = menu.box.get_parent();
+    else
+        scrollView = ensureTopLevelScrollView(menu);
     if (scrollView instanceof St.ScrollView) {
         scrollView.hscrollbar_policy = St.PolicyType.NEVER;
         scrollView.vscrollbar_policy = St.PolicyType.AUTOMATIC;
         scrollView.overlay_scrollbars = true;
-        scrollView.style = `max-height: ${maxHeightPx}px;`;
+        scrollView.enable_mouse_scrolling = false;
+        scrollView.reactive = true;
+        scrollView.style = 'max-height: ' + maxHeightPx + 'px;';
+        scrollView._tmMaxHeight = maxHeightPx;
         attachWheelScroll(scrollView);
+        capSubmenuViewport(menu, scrollView, maxHeightPx);
     }
+}
+
+// An inline PopupSubMenu animates its height to its natural height and then
+// calls set_height(-1). When the submenu sits inside a scrollable parent, the
+// parent offers unlimited height, so CSS max-height is not enough: the submenu
+// grows to its full content (Games reached 1366px), upper == page_size, and the
+// wheel does nothing. Cap the viewport explicitly after the open animation.
+function capSubmenuViewport(menu, scrollView, maxHeightPx) {
+    if (!(menu?.actor instanceof St.ScrollView) || menu._tmCapBound)
+        return;
+    menu._tmCapBound = true;
+    const cap = () => {
+        if (!menu.isOpen)
+            return;
+        const maxH = scrollView._tmMaxHeight ?? maxHeightPx;
+        const [, nat] = scrollView.get_preferred_height(-1);
+        // preferred height is already capped by max-height when the limit applies;
+        // compare against the child content instead.
+        const child = scrollView.get_child?.() ?? menu.box;
+        const [, childNat] = child.get_preferred_height(-1);
+        if (childNat > maxH + 1) {
+            if (Math.abs(scrollView.height - maxH) > 1)
+                scrollView.set_height(maxH);
+        } else if (scrollView.height !== -1) {
+            scrollView.set_height(-1);
+        }
+    };
+    menu.connect('open-state-changed', (_m, open) => {
+        if (!open)
+            return;
+        cap();
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 320, () => {
+            cap();
+            return GLib.SOURCE_REMOVE;
+        });
+    });
+    scrollView.connect('notify::height', () => {
+        // The open animation ends by restoring the natural height; re-cap.
+        if (menu.isOpen)
+            cap();
+    });
 }
 
 export default class TopMenubarExtension extends Extension {
@@ -168,6 +276,7 @@ export default class TopMenubarExtension extends Extension {
     }
 
     disable() {
+        this._restorePins();
         this._setAbsorbing(false);
         this._teardownDaemon();
         this._disablePowerButton();
@@ -421,59 +530,118 @@ export default class TopMenubarExtension extends Extension {
 
     // --- 0px Left-Edge & Aligned Popup Positioning ---
 
-    _pinLeftEdge(menu, button) {
-        menu.actor.add_style_class_name('top-menubar-left-menu');
-        menu.actor.add_style_class_name('top-menubar-popup');
+    // Deterministic edge pinning.
+    //
+    // BoxPointer._reposition() places the popup from its source actor and
+    // clamps it to the monitor work area, so a left dock (workArea.x > 0) or
+    // centering under Applications leaves the popup inset from the screen edge.
+    // The previous fix nudged bp.translation_x, but BoxPointer.open() eases
+    // translation_x back to 0, and get_transformed_position() includes the open
+    // scale and the overview / workspace-switch zoom, so the nudge could be
+    // undone or applied late (the popup sat at x=16 / x=84 for ~200 ms on
+    // reopen, and sometimes stayed there).
+    //
+    // Instead, wrap this BoxPointer's own _reposition(). It runs inside
+    // vfunc_allocate and writes the popup's allocation origin, so the pin is
+    // part of layout: it is in place on the first frame, cannot be eased away,
+    // and is recomputed on every relayout from allocation boxes (layout
+    // coordinates, not affected by scale or zoom).
+    _contentOffsetX(bp, target) {
+        let off = 0;
+        let a = target;
+        while (a && a !== bp) {
+            off += a.get_allocation_box().x1;
+            a = a.get_parent();
+        }
+        return a === bp ? off : null;
+    }
+
+    _stageLayoutX(actor) {
+        let x = 0;
+        let a = actor;
+        while (a && a !== global.stage) {
+            x += a.get_allocation_box().x1;
+            a = a.get_parent();
+        }
+        return x;
+    }
+
+    _attachPin(menu, button, desiredContentStageX) {
         const bp = menu._boxPointer;
-        if (!bp)
+        if (!bp || bp._tmOrigReposition)
             return;
-        const pin = () => {
-            if (!menu.isOpen || !bp.has_allocation())
-                return;
-            const mon = Main.layoutManager.findMonitorForActor(button) ?? Main.layoutManager.primaryMonitor;
-            const target = menu.box ?? bp.bin;
-            if (!target?.has_allocation?.())
-                return;
-            const [x] = target.get_transformed_position();
-            const dx = Math.floor(mon.x - x);
-            if (dx !== 0)
-                bp.translation_x += dx;
-        };
-        bp.connect('notify::allocation', pin);
-        menu.connect('open-state-changed', (_m, open) => {
-            if (open) {
-                bp.translation_x = 0;
-                pin();
+        bp._tmOrigReposition = bp._reposition;
+        const self = this;
+        bp._reposition = function (allocationBox) {
+            bp._tmOrigReposition.call(bp, allocationBox);
+            try {
+                const target = menu.box ?? bp.bin;
+                if (!target)
+                    return;
+                const off = self._contentOffsetX(bp, target);
+                if (off === null)
+                    return;
+                const want = desiredContentStageX(bp, target);
+                if (want === null || !Number.isFinite(want))
+                    return;
+                // allocationBox is in the parent's coordinates. Map it to the
+                // stage with the parent's current layout offset, derived from
+                // the previous allocation (allocation boxes ignore scale/zoom).
+                const parent = bp.get_parent();
+                const parentStage = parent && parent !== global.stage ? self._stageLayoutX(parent) : 0;
+                const contentStage = allocationBox.x1 + parentStage + off;
+                const dx = want - contentStage;
+                if (!Number.isFinite(dx) || Math.abs(dx) < 0.5)
+                    return;
+                const newX = Math.round(allocationBox.x1 + dx);
+                const newY = allocationBox.y1;
+                if (!Number.isFinite(newX) || !Number.isFinite(newY))
+                    return;
+                allocationBox.set_origin(newX, newY);
+            } catch (e) {
+                // Never break layout; leave BoxPointer's own position.
             }
+        };
+        (this._pinnedBps ??= []).push(bp);
+        bp.queue_relayout();
+    }
+
+    _restorePins() {
+        for (const bp of this._pinnedBps ?? []) {
+            if (bp._tmOrigReposition) {
+                bp._reposition = bp._tmOrigReposition;
+                delete bp._tmOrigReposition;
+            }
+        }
+        this._pinnedBps = [];
+    }
+
+    _pinEdge(menu, button, edge) {
+        menu.actor.add_style_class_name('top-menubar-popup');
+        if (edge === 'left')
+            menu.actor.add_style_class_name('top-menubar-left-menu');
+        this._attachPin(menu, button, (bp, target) => {
+            const mon = Main.layoutManager.findMonitorForActor(button) ?? Main.layoutManager.primaryMonitor;
+            if (edge === 'left')
+                return mon.x;
+            const tw = target.get_allocation_box().get_width();
+            return (mon.x + mon.width) - tw;
         });
+    }
+
+    _pinLeftEdge(menu, button) {
+        this._pinEdge(menu, button, 'left');
     }
 
     _alignUnderButton(menu, button) {
         menu.actor.add_style_class_name('top-menubar-popup');
-        const bp = menu._boxPointer;
-        if (!bp)
-            return;
-        const align = () => {
-            if (!menu.isOpen || !bp.has_allocation() || !button.has_allocation())
-                return;
+        this._attachPin(menu, button, (bp, target) => {
+            if (!button.has_allocation())
+                return null;
+            const tw = target.get_allocation_box().get_width();
             const mon = Main.layoutManager.findMonitorForActor(button) ?? Main.layoutManager.primaryMonitor;
-            const target = menu.box ?? bp.bin;
-            if (!target?.has_allocation?.())
-                return;
-            const [btnX] = button.get_transformed_position();
-            const [x] = target.get_transformed_position();
-            const [w] = target.get_transformed_size();
-            const desiredX = Math.max(mon.x, Math.min(btnX, mon.x + mon.width - w));
-            const dx = Math.round(desiredX - x);
-            if (dx !== 0)
-                bp.translation_x += dx;
-        };
-        bp.connect('notify::allocation', align);
-        menu.connect('open-state-changed', (_m, open) => {
-            if (open) {
-                bp.translation_x = 0;
-                align();
-            }
+            const bx = this._stageLayoutX(button);
+            return Math.max(mon.x, Math.min(bx, mon.x + mon.width - tw));
         });
     }
 
@@ -753,26 +921,7 @@ export default class TopMenubarExtension extends Extension {
                 rebuild();
         });
         rebuild();
-        btn.menu.actor.add_style_class_name('top-menubar-power-menu');
-        const bp = btn.menu._boxPointer;
-        if (bp) {
-            const pin = () => {
-                if (!btn.menu.isOpen || !bp.has_allocation())
-                    return;
-                const mon = Main.layoutManager.findMonitorForActor(btn) ?? Main.layoutManager.primaryMonitor;
-                const target = btn.menu.box ?? bp.bin;
-                const [x] = target.get_transformed_position();
-                const [w] = target.get_transformed_size();
-                const dx = Math.ceil(mon.x + mon.width - (x + w));
-                if (dx !== 0)
-                    bp.translation_x += dx;
-            };
-            bp.connect('notify::allocation', pin);
-            btn.menu.connect('open-state-changed', (_m, open) => {
-                if (open)
-                    pin();
-            });
-        }
+        this._pinEdge(btn.menu, btn, 'right');
         Main.panel.addToStatusArea('top-menubar-power', btn,
             Main.panel._rightBox.get_n_children(), 'right');
         this._powerBtn = btn;

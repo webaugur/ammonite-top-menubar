@@ -294,6 +294,38 @@ pub fn load_recent_cached(path: &Path, max_items: usize) -> Vec<RecentItem> {
     items
 }
 
+
+fn normalize_place_uri(uri: &str) -> String {
+    let t = uri.trim();
+    let trimmed = t.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.ends_with(':') {
+        t.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Drop GTK bookmarks that point at a place already listed in the special
+/// section (Home, Desktop, Documents, Downloads, Music, Pictures, Videos,
+/// Trash), comparing URIs with trailing slashes ignored.
+pub fn dedupe_bookmarks_against_special(
+    special: &[PlaceItem],
+    bookmarks: Vec<PlaceItem>,
+) -> Vec<PlaceItem> {
+    let seen: std::collections::HashSet<String> =
+        special.iter().map(|p| normalize_place_uri(&p.uri)).collect();
+    let mut out = Vec::new();
+    let mut kept: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for b in bookmarks {
+        let key = normalize_place_uri(&b.uri);
+        if seen.contains(&key) || !kept.insert(key) {
+            continue;
+        }
+        out.push(b);
+    }
+    out
+}
+
 pub fn build_places_model() -> PlacesModel {
     let home = env::var("HOME")
         .map(PathBuf::from)
@@ -352,6 +384,7 @@ pub fn build_places_model() -> PlacesModel {
     let bookmarks = fs::read_to_string(config_home.join("gtk-3.0/bookmarks"))
         .map(|c| parse_gtk_bookmarks(&c))
         .unwrap_or_default();
+    let bookmarks = dedupe_bookmarks_against_special(&special, bookmarks);
 
     let user = env::var("USER").unwrap_or_else(|_| "user".to_string());
     let uid = current_uid();
@@ -543,5 +576,41 @@ tmpfs /run tmpfs rw 0 0
         assert_eq!(recent[0].name, "My Report.pdf");
         assert_eq!(recent[0].mime_type, "application/pdf");
         assert_eq!(recent[1].name, "old.txt");
+    }
+
+    #[test]
+    fn test_dedupe_bookmarks_against_special() {
+        let mk = |name: &str, uri: &str| PlaceItem {
+            name: name.to_string(),
+            uri: uri.to_string(),
+            icon: "folder".to_string(),
+            kind: "bookmark".to_string(),
+        };
+        let special = vec![
+            mk("Home", "file:///home/user"),
+            mk("Desktop", "file:///home/user/Desktop"),
+            mk("Documents", "file:///home/user/Documents"),
+            mk("Downloads", "file:///home/user/Downloads"),
+            mk("Music", "file:///home/user/Music"),
+            mk("Pictures", "file:///home/user/Pictures"),
+            mk("Videos", "file:///home/user/Videos"),
+            mk("Trash", "trash:///"),
+        ];
+        let bookmarks = vec![
+            mk("user@Thumper", "sftp://thumper.local/home/user"),
+            mk("Documents", "file:///home/user/Documents/"),
+            mk("Icons", "file:///usr/share/icons/Yaru/48x48"),
+            mk("Desktop", "file:///home/user/Desktop"),
+            mk("Applications", "file:///usr/share/applications"),
+            mk("Autostart", "file:///home/user/.config/autostart"),
+            mk("Music", "file:///home/user/Music"),
+            mk("Pictures", "file:///home/user/Pictures"),
+            mk("Videos", "file:///home/user/Videos"),
+            mk("Downloads", "file:///home/user/Downloads"),
+            mk("Icons again", "file:///usr/share/icons/Yaru/48x48/"),
+        ];
+        let out = dedupe_bookmarks_against_special(&special, bookmarks);
+        let names: Vec<&str> = out.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, vec!["user@Thumper", "Icons", "Applications", "Autostart"]);
     }
 }
