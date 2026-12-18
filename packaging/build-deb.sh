@@ -15,7 +15,7 @@ UUID=top-menubar@webaugur.com
 SRC="$REPO/extension"
 DAEMON="$REPO/daemon"
 ARCH="$(dpkg --print-architecture)"
-DEBVER="${TOPMENUBAR_DEBVER:-2.1-2}"
+DEBVER="${TOPMENUBAR_DEBVER:-2.2-1}"
 EXTDIR=/usr/share/gnome-shell/extensions/$UUID
 ROOT="${TMPDIR:-/tmp}/$PKG-root"
 
@@ -75,6 +75,17 @@ EOF
 cat > "$ROOT/usr/share/doc/$PKG/changelog.Debian" <<EOF
 $PKG ($DEBVER) stable; urgency=medium
 
+  * Break up GNOME Quick Settings into standalone right-side icon menus (#3):
+    - Integrated inline 3x-width (48px) volume slider with Audio Nanny
+      (direct drag + wheel scroll, no duplicate speaker icon).
+    - Added standalone Bluetooth menu with paired devices, connect/disconnect
+      toggles, and battery icon + percentage (BlueZ Battery1 + UPower fallback).
+    - Added standalone Network, Power Mode (power-profiles-daemon), and
+      Display Mode (Light / Dark / Night with Night Light) menus.
+    - Expanded 0px-right Power menu with Settings, Lock, Screenshot, Do Not
+      Disturb toggle, Suspend, Log Out, Restart, divider, and Power Off.
+    - Hidden monolithic Quick Settings card while enabled (restored cleanly
+      on disable) and exposed system D-Bus backend in ammonite-menubar-daemon.
   * Phase 1 of webaugur/ammonite-top-menubar#1:
     - Added shared Rust D-Bus backend (ammonite-menubar-daemon) serving
       localized XDG Applications, Places/Favorites, mtime-cached instant

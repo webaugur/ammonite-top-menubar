@@ -4,6 +4,7 @@
 
 mod apps;
 mod places;
+mod system;
 
 use std::collections::HashMap;
 use std::env;
@@ -124,8 +125,171 @@ impl MenubarBackend {
     #[zbus(signal)]
     async fn applications_changed(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
 
+    // --- System controls (Quick Settings breakup, issue #3) ---
+
+    async fn get_bluetooth_state(&self) -> zbus::fdo::Result<String> {
+        let state = system::get_bluetooth_state().await;
+        serde_json::to_string(&state).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn set_bluetooth_powered(
+        &self,
+        powered: bool,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<bool> {
+        let ok = system::set_bluetooth_powered(powered).await;
+        if ok {
+            let _ = Self::system_state_changed(&emitter, "bluetooth").await;
+        }
+        Ok(ok)
+    }
+
+    async fn connect_bluetooth_device(
+        &self,
+        device_path: String,
+        connect: bool,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<bool> {
+        let ok = system::connect_bluetooth_device(&device_path, connect).await;
+        if ok {
+            let _ = Self::system_state_changed(&emitter, "bluetooth").await;
+        }
+        Ok(ok)
+    }
+
+    async fn get_network_state(&self) -> zbus::fdo::Result<String> {
+        let state = system::get_network_state().await;
+        serde_json::to_string(&state).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn toggle_network_connection(
+        &self,
+        conn_path: String,
+        activate: bool,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<bool> {
+        let ok = system::toggle_network_connection(&conn_path, activate).await;
+        if ok {
+            let _ = Self::system_state_changed(&emitter, "network").await;
+        }
+        Ok(ok)
+    }
+
+    async fn set_networking_enabled(
+        &self,
+        enabled: bool,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<bool> {
+        let ok = system::set_networking_enabled(enabled).await;
+        if ok {
+            let _ = Self::system_state_changed(&emitter, "network").await;
+        }
+        Ok(ok)
+    }
+
+    async fn set_wireless_enabled(
+        &self,
+        enabled: bool,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<bool> {
+        let ok = system::set_wireless_enabled(enabled).await;
+        if ok {
+            let _ = Self::system_state_changed(&emitter, "network").await;
+        }
+        Ok(ok)
+    }
+
+    async fn get_power_profile_state(&self) -> zbus::fdo::Result<String> {
+        let state = system::get_power_profile_state().await;
+        serde_json::to_string(&state).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn set_power_profile(
+        &self,
+        profile: String,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<bool> {
+        let ok = system::set_power_profile(&profile).await;
+        if ok {
+            let _ = Self::system_state_changed(&emitter, "power-profile").await;
+        }
+        Ok(ok)
+    }
+
+    async fn get_volume_state(&self) -> zbus::fdo::Result<String> {
+        let state = tokio::task::spawn_blocking(system::get_volume_state)
+            .await
+            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        serde_json::to_string(&state).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn set_volume(
+        &self,
+        volume: f64,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<bool> {
+        let ok = tokio::task::spawn_blocking(move || system::set_volume(volume))
+            .await
+            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        if ok {
+            let _ = Self::system_state_changed(&emitter, "volume").await;
+        }
+        Ok(ok)
+    }
+
+    async fn toggle_mute(
+        &self,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<bool> {
+        let ok = tokio::task::spawn_blocking(system::toggle_mute)
+            .await
+            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        if ok {
+            let _ = Self::system_state_changed(&emitter, "volume").await;
+        }
+        Ok(ok)
+    }
+
+    async fn get_display_and_dnd_state(&self) -> zbus::fdo::Result<String> {
+        let state = tokio::task::spawn_blocking(system::get_display_and_dnd_state)
+            .await
+            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        serde_json::to_string(&state).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn set_display_mode(
+        &self,
+        mode: String,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<bool> {
+        let ok = tokio::task::spawn_blocking(move || system::set_display_mode(&mode))
+            .await
+            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        if ok {
+            let _ = Self::system_state_changed(&emitter, "display").await;
+        }
+        Ok(ok)
+    }
+
+    async fn set_dnd(
+        &self,
+        enabled: bool,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<bool> {
+        let ok = tokio::task::spawn_blocking(move || system::set_dnd(enabled))
+            .await
+            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        if ok {
+            let _ = Self::system_state_changed(&emitter, "dnd").await;
+        }
+        Ok(ok)
+    }
+
     #[zbus(signal)]
     async fn places_changed(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn system_state_changed(emitter: &SignalEmitter<'_>, subsystem: &str) -> zbus::Result<()>;
 }
 
 fn dir_fingerprint(paths: &[PathBuf]) -> HashMap<PathBuf, (Option<SystemTime>, usize)> {
@@ -254,3 +418,4 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+

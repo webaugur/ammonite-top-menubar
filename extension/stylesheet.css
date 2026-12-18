@@ -169,3 +169,93 @@
 .top-menubar-power-menu .popup-separator-menu-item {
   margin-right: 0;
 }
+
+/* Standalone right-side icon buttons & inline 3x volume slider (#3) */
+.top-menubar-right-btn {
+  border-radius: 0;
+  margin: 0;
+  padding: 0 7px;
+  -natural-hpadding: 7px;
+  -minimum-hpadding: 5px;
+}
+
+.top-menubar-right-btn:hover,
+.top-menubar-right-btn:active,
+.top-menubar-right-btn:focus,
+.top-menubar-right-btn:checked {
+  border-radius: 0;
+}
+
+/* Power button flush to the 0px right screen edge (Fitts's Law) */
+.top-menubar-power-btn {
+  padding-right: 10px;
+  margin-right: 0;
+  border-right-width: 0;
+}
+
+/* Inline 3x volume slider (48px wide = 3 * 16px icon) */
+.top-menubar-volume-btn {
+  padding: 0 6px;
+}
+
+.top-menubar-volume-btn.top-menubar-volume-attached {
+  padding-left: 2px;
+  margin-left: 0;
+}
+
+.top-menubar-volume-box {
+  spacing: 4px;
+}
+
+.top-menubar-vol-mute-btn {
+  padding: 0 2px;
+  border-radius: 0;
+}
+
+.top-menubar-volume-slider {
+  width: 48px;
+  min-width: 48px;
+  max-width: 48px;
+  height: 16px;
+  -barlevel-height: 4px;
+  -slider-handle-radius: 5px;
+}
+
+.top-menubar-volume-slider.top-menubar-volume-muted {
+  opacity: 130;
+}
+
+/* Bluetooth & Network menu rows with battery icon + percentage */
+.top-menubar-bt-item,
+.top-menubar-net-item {
+  spacing: 8px;
+}
+
+.top-menubar-bt-connected {
+  font-weight: bold;
+}
+
+.top-menubar-bt-disconnected {
+  opacity: 210;
+}
+
+.top-menubar-bt-battery {
+  spacing: 3px;
+  padding: 0 6px 0 4px;
+}
+
+.top-menubar-bt-battery-icon {
+  icon-size: 14px;
+}
+
+.top-menubar-bt-battery-label {
+  font-size: 0.9em;
+  opacity: 220;
+}
+
+.top-menubar-section-header {
+  font-weight: bold;
+  font-size: 0.9em;
+  opacity: 190;
+}
+

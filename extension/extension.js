@@ -13,6 +13,9 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
+import * as Slider from 'resource:///org/gnome/shell/ui/slider.js';
+import * as SystemActions from 'resource:///org/gnome/shell/misc/systemActions.js';
+import * as Volume from 'resource:///org/gnome/shell/ui/status/volume.js';
 
 const TOP_BUS_NAME = 'com.webaugur.TopMenubar';
 const DAEMON_BUS = 'com.webaugur.AmmoniteMenubar';
@@ -215,8 +218,27 @@ export default class TopMenubarExtension extends Extension {
         this._daemonWatchId = 0;
         this._daemonSigIds = [];
         this._hiddenLegacy = new Map();
+        this._qsSavedVisible = null;
+        this._rightButtons = [];
+        this._rightBoxAddedId = 0;
+        this._soundNannyScrollSig = null;
+        this._volSyncing = false;
+        this._volMixer = null;
+        this._volMixerIds = [];
+        this._volSink = null;
+        this._volSinkIds = [];
+        this._ifaceSettings = null;
+        this._colorSettings = null;
+        this._notifSettings = null;
+        this._settingsSigIds = [];
+        this._btCache = null;
+        this._netCache = null;
+        this._ppdCache = null;
+        this._systemPollId = 0;
 
-        this._enablePowerButton();
+        this._initSystemSettings();
+        this._hideQuickSettings();
+        this._enableRightControls();
 
         // Unified top menubar root container at 0px left, 0px top with MENU_BAR a11y role
         this._menubarBox = new St.BoxLayout({
@@ -248,6 +270,18 @@ export default class TopMenubarExtension extends Extension {
         this._hideLegacyMenus();
         this._extStateId = Main.extensionManager.connect('extension-state-changed', () => {
             this._hideLegacyMenus();
+            this._hideQuickSettings();
+            this._syncAudioNannyIntegration();
+            this._arrangeRightBox();
+        });
+        this._rightBoxAddedId = Main.panel._rightBox.connect('child-added', () => {
+            GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                if (this._menubarBox) {
+                    this._syncAudioNannyIntegration();
+                    this._arrangeRightBox();
+                }
+                return GLib.SOURCE_REMOVE;
+            });
         });
 
         // Move clock from center to left edge of right box (preserved from 2.0)
@@ -279,7 +313,15 @@ export default class TopMenubarExtension extends Extension {
         this._restorePins();
         this._setAbsorbing(false);
         this._teardownDaemon();
-        this._disablePowerButton();
+        if (this._rightBoxAddedId) {
+            try {
+                Main.panel._rightBox.disconnect(this._rightBoxAddedId);
+            } catch (_e) {}
+            this._rightBoxAddedId = 0;
+        }
+        this._disableRightControls();
+        this._teardownSystemSettings();
+        this._restoreQuickSettings();
 
         if (this._extStateId) {
             Main.extensionManager.disconnect(this._extStateId);
@@ -374,16 +416,21 @@ export default class TopMenubarExtension extends Extension {
                     if (!this._menubarBox)
                         return; // extension already disabled
                     this._daemonProxy = proxy;
-                    const sigId = proxy.connect('g-signal', (_p, _sender, signalName) => {
-                        if (signalName === 'ApplicationsChanged')
+                    const sigId = proxy.connect('g-signal', (_p, _sender, signalName, params) => {
+                        if (signalName === 'ApplicationsChanged') {
                             this._refreshAppsCache();
-                        else if (signalName === 'PlacesChanged')
+                        } else if (signalName === 'PlacesChanged') {
                             this._refreshPlacesCache();
+                        } else if (signalName === 'SystemStateChanged') {
+                            const [sub] = params ? params.deep_unpack() : ['all'];
+                            this._refreshSystemSubsystem(sub);
+                        }
                     });
                     this._daemonSigIds.push([proxy, sigId]);
                     this._setAbsorbing(true);
                     this._refreshAppsCache();
                     this._refreshPlacesCache();
+                    this._refreshAllSystemStates();
                 } catch (e) {
                     console.warn(`top-menubar: failed to connect to ${DAEMON_BUS}: ${e.message}`);
                 }
@@ -885,37 +932,1150 @@ export default class TopMenubarExtension extends Extension {
         }
     }
 
-    // --- Power Button (preserved from 2.0, flush right edge) ---
+    // --- Quick Settings breakup: standalone right-side icon menus & inline volume slider (#3) ---
+
+    _alignRightUnderButton(menu, button) {
+        menu.actor.add_style_class_name('top-menubar-popup');
+        this._attachPin(menu, button, (bp, target) => {
+            if (!button.has_allocation())
+                return null;
+            const tw = target.get_allocation_box().get_width();
+            const bw = button.get_allocation_box().get_width();
+            const mon = Main.layoutManager.findMonitorForActor(button) ?? Main.layoutManager.primaryMonitor;
+            const bx = this._stageLayoutX(button);
+            const rightAligned = bx + bw - tw;
+            return Math.max(mon.x, Math.min(rightAligned, mon.x + mon.width - tw));
+        });
+    }
+
+    _hideQuickSettings() {
+        const qs = Main.panel.statusArea.quickSettings?.container;
+        if (!qs)
+            return;
+        if (this._qsSavedVisible === null)
+            this._qsSavedVisible = qs.visible;
+        qs.visible = false;
+    }
+
+    _restoreQuickSettings() {
+        const qs = Main.panel.statusArea.quickSettings?.container;
+        if (qs && this._qsSavedVisible !== null) {
+            try {
+                qs.visible = this._qsSavedVisible;
+            } catch (_e) {}
+        }
+        this._qsSavedVisible = null;
+    }
+
+    _initSystemSettings() {
+        try {
+            this._ifaceSettings = new Gio.Settings({schema_id: 'org.gnome.desktop.interface'});
+            this._settingsSigIds.push([
+                this._ifaceSettings,
+                this._ifaceSettings.connect('changed::color-scheme', () => this._updateDisplayModeUi()),
+            ]);
+        } catch (_e) {
+            this._ifaceSettings = null;
+        }
+        try {
+            this._colorSettings = new Gio.Settings({schema_id: 'org.gnome.settings-daemon.plugins.color'});
+            this._settingsSigIds.push([
+                this._colorSettings,
+                this._colorSettings.connect('changed::night-light-enabled', () => this._updateDisplayModeUi()),
+            ]);
+        } catch (_e) {
+            this._colorSettings = null;
+        }
+        try {
+            this._notifSettings = new Gio.Settings({schema_id: 'org.gnome.desktop.notifications'});
+            this._settingsSigIds.push([
+                this._notifSettings,
+                this._notifSettings.connect('changed::show-banners', () => this._updateDndUi()),
+            ]);
+        } catch (_e) {
+            this._notifSettings = null;
+        }
+    }
+
+    _teardownSystemSettings() {
+        for (const [obj, id] of this._settingsSigIds ?? []) {
+            try {
+                obj.disconnect(id);
+            } catch (_e) {}
+        }
+        this._settingsSigIds = [];
+        this._ifaceSettings = null;
+        this._colorSettings = null;
+        this._notifSettings = null;
+    }
+
+    _callDaemonJson(method, onDone) {
+        if (!this._daemonProxy)
+            return;
+        this._daemonProxy.call(
+            method,
+            null,
+            Gio.DBusCallFlags.NONE,
+            5000,
+            null,
+            (proxy, res) => {
+                try {
+                    const out = proxy.call_finish(res);
+                    const [jsonStr] = out.deep_unpack();
+                    const parsed = JSON.parse(jsonStr);
+                    if (onDone && this._menubarBox)
+                        onDone(parsed);
+                } catch (e) {
+                    console.warn('top-menubar: ' + method + ' error: ' + e.message);
+                }
+            }
+        );
+    }
+
+    _callDaemonArgs(method, sig, args, onDone = null) {
+        if (!this._daemonProxy)
+            return;
+        this._daemonProxy.call(
+            method,
+            sig ? new GLib.Variant(sig, args) : null,
+            Gio.DBusCallFlags.NONE,
+            10000,
+            null,
+            (proxy, res) => {
+                try {
+                    const out = proxy.call_finish(res);
+                    const [ok] = out.deep_unpack();
+                    if (onDone && this._menubarBox)
+                        onDone(Boolean(ok));
+                } catch (e) {
+                    console.warn('top-menubar: ' + method + ' error: ' + e.message);
+                    if (onDone && this._menubarBox)
+                        onDone(false);
+                }
+            }
+        );
+    }
+
+    _launchSettings(panel = '') {
+        try {
+            const argv = panel ? ['gnome-control-center', panel] : ['gnome-control-center'];
+            Gio.Subprocess.new(argv, Gio.SubprocessFlags.NONE);
+        } catch (e) {
+            console.warn('top-menubar: failed to launch gnome-control-center: ' + e.message);
+        }
+    }
+
+    _enableRightControls() {
+        this._enableVolumeControl();
+        this._enableBluetoothButton();
+        this._enableNetworkButton();
+        this._enablePowerProfileButton();
+        this._enableDisplayModeButton();
+        this._enablePowerButton();
+        this._syncAudioNannyIntegration();
+        this._arrangeRightBox();
+
+        // Periodic light background refresh (every 10s) for top-bar status icons
+        this._systemPollId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 10, () => {
+            if (!this._menubarBox)
+                return GLib.SOURCE_REMOVE;
+            this._refreshAllSystemStates();
+            return GLib.SOURCE_CONTINUE;
+        });
+    }
+
+    _disableRightControls() {
+        if (this._systemPollId) {
+            GLib.source_remove(this._systemPollId);
+            this._systemPollId = 0;
+        }
+        this._detachAudioNannyScroll();
+        this._disableVolumeControl();
+        for (const key of ['_btBtn', '_netBtn', '_ppdBtn', '_displayBtn', '_powerBtn']) {
+            if (this[key]) {
+                try {
+                    this[key].destroy();
+                } catch (_e) {}
+                this[key] = null;
+            }
+        }
+        this._rightButtons = [];
+        this._btIcon = null;
+        this._netIcon = null;
+        this._ppdIcon = null;
+        this._displayIcon = null;
+        this._dndSwitchItem = null;
+    }
+
+    _refreshSystemSubsystem(sub) {
+        if (sub === 'bluetooth' || sub === 'all')
+            this._refreshBluetoothState();
+        if (sub === 'network' || sub === 'all')
+            this._refreshNetworkState();
+        if (sub === 'power-profile' || sub === 'all')
+            this._refreshPowerProfileState();
+        if (sub === 'volume' || sub === 'all')
+            this._refreshVolumeFromDaemon();
+        if (sub === 'display' || sub === 'all')
+            this._updateDisplayModeUi();
+        if (sub === 'dnd' || sub === 'all')
+            this._updateDndUi();
+    }
+
+    _refreshAllSystemStates() {
+        this._refreshBluetoothState();
+        this._refreshNetworkState();
+        this._refreshPowerProfileState();
+        if (!this._volSink)
+            this._refreshVolumeFromDaemon();
+        this._updateDisplayModeUi();
+        this._updateDndUi();
+    }
+
+    _arrangeRightBox() {
+        const rb = Main.panel._rightBox;
+        if (!rb)
+            return;
+        // Desired rightmost sequence (left to right):
+        // [ammonite-sound-nanny (if installed)] [volume slider] [bluetooth] [network] [power-profile] [display-mode] [power @ 0px right]
+        const ordered = [];
+        const soundNanny = Main.panel.statusArea['ammonite-sound-nanny']?.container;
+        if (soundNanny && soundNanny.get_parent() === rb)
+            ordered.push(soundNanny);
+        for (const btn of [this._volBtn, this._btBtn, this._netBtn, this._ppdBtn, this._displayBtn, this._powerBtn]) {
+            if (btn?.container && btn.container.get_parent() === rb)
+                ordered.push(btn.container);
+        }
+        for (const child of ordered) {
+            rb.set_child_above_sibling(child, null);
+        }
+    }
+
+    // --- 1. Audio Nanny integration + inline 3x volume slider ---
+
+    _detachAudioNannyScroll() {
+        if (this._soundNannyScrollSig) {
+            const [actor, id] = this._soundNannyScrollSig;
+            try {
+                actor.disconnect(id);
+            } catch (_e) {}
+            this._soundNannyScrollSig = null;
+        }
+    }
+
+    _syncAudioNannyIntegration() {
+        const nanny = Main.panel.statusArea['ammonite-sound-nanny'];
+        const hasNanny = Boolean(nanny && nanny.visible && nanny.container?.visible);
+        if (this._volFallbackBtn)
+            this._volFallbackBtn.visible = !hasNanny;
+        if (this._volBtn) {
+            if (hasNanny)
+                this._volBtn.add_style_class_name('top-menubar-volume-attached');
+            else
+                this._volBtn.remove_style_class_name('top-menubar-volume-attached');
+        }
+        if (hasNanny) {
+            if (!this._soundNannyScrollSig || this._soundNannyScrollSig[0] !== nanny) {
+                this._detachAudioNannyScroll();
+                const sid = nanny.connect('scroll-event', (_actor, event) => this._onVolumeScroll(event));
+                this._soundNannyScrollSig = [nanny, sid];
+            }
+            nanny.add_style_class_name('top-menubar-right-btn');
+        } else {
+            this._detachAudioNannyScroll();
+        }
+    }
+
+    _enableVolumeControl() {
+        const btn = new PanelMenu.Button(0.0, 'Volume', true);
+        btn.add_style_class_name('top-menubar-right-btn');
+        btn.add_style_class_name('top-menubar-volume-btn');
+        btn.accessible_name = 'Volume';
+
+        const box = new St.BoxLayout({
+            style_class: 'top-menubar-volume-box',
+            y_align: Clutter.ActorAlign.CENTER,
+            reactive: true,
+        });
+
+        // Fallback icon shown ONLY when ammonite-sound-nanny is not active (no duplicate icon!)
+        const fallbackBtn = new St.Button({
+            style_class: 'top-menubar-vol-mute-btn',
+            reactive: true,
+            can_focus: true,
+            y_align: Clutter.ActorAlign.CENTER,
+            accessible_name: 'Mute Volume',
+        });
+        const fallbackIcon = new St.Icon({
+            icon_name: 'audio-volume-high-symbolic',
+            icon_size: 16,
+            style_class: 'system-status-icon top-menubar-vol-icon',
+        });
+        fallbackBtn.set_child(fallbackIcon);
+        fallbackBtn.connect('clicked', () => this._toggleVolumeMute());
+
+        // Inline volume slider: exact 3x icon width (3 * 16px = 48px), draggable + wheel-scrollable
+        const slider = new Slider.Slider(0.5);
+        slider.add_style_class_name('top-menubar-volume-slider');
+        slider.width = 48;
+        slider.y_align = Clutter.ActorAlign.CENTER;
+        slider.reactive = true;
+        slider.can_focus = true;
+        slider.accessible_name = 'Volume Slider';
+
+        slider.connect('notify::value', () => {
+            if (this._volSyncing)
+                return;
+            this._applyVolumeValue(slider.value);
+        });
+        slider.connect('scroll-event', (_a, event) => this._onVolumeScroll(event));
+        box.connect('scroll-event', (_a, event) => this._onVolumeScroll(event));
+        btn.connect('scroll-event', (_a, event) => this._onVolumeScroll(event));
+        btn.connect('button-press-event', (_a, event) => {
+            if (event.get_button() === Clutter.BUTTON_MIDDLE) {
+                this._toggleVolumeMute();
+                return Clutter.EVENT_STOP;
+            }
+            return Clutter.EVENT_PROPAGATE;
+        });
+
+        box.add_child(fallbackBtn);
+        box.add_child(slider);
+        btn.add_child(box);
+
+        this._volBtn = btn;
+        this._volFallbackBtn = fallbackBtn;
+        this._volFallbackIcon = fallbackIcon;
+        this._volSlider = slider;
+
+        Main.panel.addToStatusArea('top-menubar-volume', btn,
+            Main.panel._rightBox.get_n_children(), 'right');
+
+        this._connectVolumeMixer();
+        this._refreshVolumeFromDaemon();
+    }
+
+    _connectVolumeMixer() {
+        try {
+            const mixer = Volume.getMixerControl();
+            this._volMixer = mixer;
+            this._volMixerIds = [
+                mixer.connect('state-changed', () => this._bindDefaultSink()),
+                mixer.connect('default-sink-changed', () => this._bindDefaultSink()),
+            ];
+            this._bindDefaultSink();
+        } catch (e) {
+            console.warn('top-menubar: Gvc mixer unavailable, using daemon fallback: ' + e.message);
+        }
+    }
+
+    _unbindDefaultSink() {
+        if (this._volSink) {
+            for (const id of this._volSinkIds ?? []) {
+                try {
+                    this._volSink.disconnect(id);
+                } catch (_e) {}
+            }
+        }
+        this._volSink = null;
+        this._volSinkIds = [];
+    }
+
+    _bindDefaultSink() {
+        this._unbindDefaultSink();
+        const sink = this._volMixer?.get_default_sink?.();
+        if (!sink)
+            return;
+        this._volSink = sink;
+        this._volSinkIds = [
+            sink.connect('notify::volume', () => this._syncVolumeFromSink()),
+            sink.connect('notify::is-muted', () => this._syncVolumeFromSink()),
+        ];
+        this._syncVolumeFromSink();
+    }
+
+    _syncVolumeFromSink() {
+        if (!this._volSink || !this._volSlider || !this._volMixer)
+            return;
+        const maxVol = this._volMixer.get_vol_max_norm() || 65536;
+        const muted = Boolean(this._volSink.is_muted);
+        const pct = Math.max(0, Math.min(1, (this._volSink.volume || 0) / maxVol));
+        this._setSliderUi(pct, muted);
+    }
+
+    _setSliderUi(pct, muted) {
+        if (!this._volSlider)
+            return;
+        this._volSyncing = true;
+        try {
+            this._volSlider.value = muted ? 0 : Math.max(0, Math.min(1, pct));
+            if (muted)
+                this._volSlider.add_style_class_name('top-menubar-volume-muted');
+            else
+                this._volSlider.remove_style_class_name('top-menubar-volume-muted');
+            if (this._volFallbackIcon) {
+                let iconName = 'audio-volume-high-symbolic';
+                if (muted || pct <= 0.001)
+                    iconName = 'audio-volume-muted-symbolic';
+                else if (pct < 0.34)
+                    iconName = 'audio-volume-low-symbolic';
+                else if (pct < 0.67)
+                    iconName = 'audio-volume-medium-symbolic';
+                this._volFallbackIcon.icon_name = iconName;
+            }
+        } finally {
+            this._volSyncing = false;
+        }
+    }
+
+    _refreshVolumeFromDaemon() {
+        this._callDaemonJson('GetVolumeState', st => {
+            if (!st?.available || this._volSink)
+                return;
+            this._setSliderUi(st.volume, st.muted);
+        });
+    }
+
+    _applyVolumeValue(val) {
+        const clamped = Math.max(0, Math.min(1, val));
+        if (this._volSink && this._volMixer) {
+            const maxVol = this._volMixer.get_vol_max_norm() || 65536;
+            if (clamped > 0 && this._volSink.is_muted)
+                this._volSink.change_is_muted(false);
+            this._volSink.volume = Math.round(clamped * maxVol);
+            this._volSink.push_volume();
+            this._setSliderUi(clamped, false);
+        } else {
+            this._setSliderUi(clamped, clamped <= 0.001);
+            this._callDaemonArgs('SetVolume', '(d)', [clamped]);
+        }
+    }
+
+    _toggleVolumeMute() {
+        if (this._volSink) {
+            this._volSink.change_is_muted(!this._volSink.is_muted);
+            this._syncVolumeFromSink();
+        } else {
+            this._callDaemonArgs('ToggleMute', null, null, () => this._refreshVolumeFromDaemon());
+        }
+    }
+
+    _onVolumeScroll(event) {
+        if (!this._volSlider)
+            return Clutter.EVENT_PROPAGATE;
+        const dir = event.get_scroll_direction();
+        let delta = 0;
+        if (dir === Clutter.ScrollDirection.UP) {
+            delta = 0.05;
+        } else if (dir === Clutter.ScrollDirection.DOWN) {
+            delta = -0.05;
+        } else if (dir === Clutter.ScrollDirection.SMOOTH) {
+            const [, dy] = event.get_scroll_delta();
+            delta = -dy * 0.05;
+        } else {
+            return Clutter.EVENT_PROPAGATE;
+        }
+        const base = this._volSink && this._volMixer
+            ? (this._volSink.volume || 0) / (this._volMixer.get_vol_max_norm() || 65536)
+            : this._volSlider.value;
+        const next = Math.max(0, Math.min(1, base + delta));
+        this._applyVolumeValue(next);
+        return Clutter.EVENT_STOP;
+    }
+
+    _disableVolumeControl() {
+        this._unbindDefaultSink();
+        if (this._volMixer) {
+            for (const id of this._volMixerIds ?? []) {
+                try {
+                    this._volMixer.disconnect(id);
+                } catch (_e) {}
+            }
+        }
+        this._volMixer = null;
+        this._volMixerIds = [];
+        if (this._volBtn) {
+            try {
+                this._volBtn.destroy();
+            } catch (_e) {}
+            this._volBtn = null;
+        }
+        this._volFallbackBtn = null;
+        this._volFallbackIcon = null;
+        this._volSlider = null;
+    }
+
+    // --- 2. Standalone Bluetooth Menu (with Connect/Disconnect toggle + Battery level) ---
+
+    _enableBluetoothButton() {
+        const btn = new PanelMenu.Button(0.0, 'Bluetooth', false);
+        btn.add_style_class_name('top-menubar-right-btn');
+        btn.accessible_role = Atk.Role.MENU;
+        btn.accessible_name = 'Bluetooth';
+
+        const icon = new St.Icon({
+            icon_name: 'bluetooth-active-symbolic',
+            style_class: 'system-status-icon',
+        });
+        btn.add_child(icon);
+
+        this._alignRightUnderButton(btn.menu, btn);
+        btn.menu.connect('open-state-changed', (_m, open) => {
+            if (open) {
+                this._rebuildBluetoothMenu(btn.menu);
+                this._refreshBluetoothState(() => {
+                    if (btn.menu.isOpen)
+                        this._rebuildBluetoothMenu(btn.menu);
+                });
+            }
+        });
+
+        this._rebuildBluetoothMenu(btn.menu);
+        Main.panel.addToStatusArea('top-menubar-bluetooth', btn,
+            Main.panel._rightBox.get_n_children(), 'right');
+        this._btBtn = btn;
+        this._btIcon = icon;
+    }
+
+    _refreshBluetoothState(onDone = null) {
+        this._callDaemonJson('GetBluetoothState', st => {
+            this._btCache = st;
+            this._updateBluetoothIcon();
+            if (this._btBtn && !this._btBtn.menu.isOpen)
+                this._rebuildBluetoothMenu(this._btBtn.menu);
+            if (onDone)
+                onDone(st);
+        });
+    }
+
+    _updateBluetoothIcon() {
+        if (!this._btIcon)
+            return;
+        const st = this._btCache;
+        if (!st || !st.available || !st.powered) {
+            this._btIcon.icon_name = 'bluetooth-disabled-symbolic';
+            return;
+        }
+        const anyConnected = (st.devices ?? []).some(d => d.connected);
+        this._btIcon.icon_name = anyConnected
+            ? 'bluetooth-active-symbolic'
+            : 'bluetooth-disconnected-symbolic';
+    }
+
+    _rebuildBluetoothMenu(menu) {
+        menu.removeAll();
+        const st = this._btCache;
+        const available = Boolean(st?.available);
+        const powered = Boolean(st?.powered);
+
+        const powerItem = new PopupMenu.PopupSwitchMenuItem('Bluetooth', powered);
+        powerItem.setSensitive(available);
+        powerItem.connect('toggled', (_item, state) => {
+            this._callDaemonArgs('SetBluetoothPowered', '(b)', [state], () => {
+                GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => {
+                    if (this._menubarBox)
+                        this._refreshBluetoothState(() => {
+                            if (menu.isOpen)
+                                this._rebuildBluetoothMenu(menu);
+                        });
+                    return GLib.SOURCE_REMOVE;
+                });
+            });
+        });
+        menu.addMenuItem(powerItem);
+        menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        const devices = st?.devices ?? [];
+        if (!available) {
+            const mi = new PopupMenu.PopupMenuItem('No Bluetooth adapter');
+            mi.setSensitive(false);
+            menu.addMenuItem(mi);
+        } else if (!powered) {
+            const mi = new PopupMenu.PopupMenuItem('Bluetooth is off');
+            mi.setSensitive(false);
+            menu.addMenuItem(mi);
+        } else if (devices.length === 0) {
+            const mi = new PopupMenu.PopupMenuItem('No paired devices');
+            mi.setSensitive(false);
+            menu.addMenuItem(mi);
+        } else {
+            for (const dev of devices) {
+                const row = new PopupMenu.PopupBaseMenuItem({
+                    style_class: 'top-menubar-bt-item',
+                });
+                row.accessible_role = Atk.Role.MENU_ITEM;
+                row.accessible_name = dev.battery_percentage != null
+                    ? dev.name + ' (' + dev.battery_percentage + '%)'
+                    : dev.name;
+
+                row.add_child(makeIcon(dev.icon, 'bluetooth-active-symbolic', 16));
+
+                const nameLabel = new St.Label({
+                    text: dev.name,
+                    x_expand: true,
+                    y_align: Clutter.ActorAlign.CENTER,
+                    style_class: dev.connected ? 'top-menubar-bt-connected' : 'top-menubar-bt-disconnected',
+                });
+                row.add_child(nameLabel);
+
+                // Battery icon + percentage next to every Bluetooth device reporting battery
+                if (dev.battery_percentage !== null && dev.battery_percentage !== undefined) {
+                    const batBox = new St.BoxLayout({
+                        style_class: 'top-menubar-bt-battery',
+                        y_align: Clutter.ActorAlign.CENTER,
+                    });
+                    batBox.add_child(new St.Icon({
+                        icon_name: dev.battery_icon || 'battery-level-50-symbolic',
+                        icon_size: 14,
+                        style_class: 'top-menubar-bt-battery-icon',
+                        y_align: Clutter.ActorAlign.CENTER,
+                    }));
+                    batBox.add_child(new St.Label({
+                        text: String(dev.battery_percentage) + '%',
+                        style_class: 'top-menubar-bt-battery-label',
+                        y_align: Clutter.ActorAlign.CENTER,
+                    }));
+                    row.add_child(batBox);
+                }
+
+                const toggle = new PopupMenu.Switch(Boolean(dev.connected));
+                toggle.y_align = Clutter.ActorAlign.CENTER;
+                row.add_child(toggle);
+
+                row.connect('activate', () => {
+                    const nextState = !dev.connected;
+                    toggle.state = nextState;
+                    this._callDaemonArgs('ConnectBluetoothDevice', '(sb)', [dev.path, nextState], () => {
+                        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 800, () => {
+                            if (this._menubarBox)
+                                this._refreshBluetoothState(() => {
+                                    if (menu.isOpen)
+                                        this._rebuildBluetoothMenu(menu);
+                                });
+                            return GLib.SOURCE_REMOVE;
+                        });
+                    });
+                });
+                menu.addMenuItem(row);
+            }
+        }
+
+        menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        menu.addMenuItem(this._makeIconMenuItem(
+            'Bluetooth Settings…',
+            'preferences-system-symbolic',
+            'emblem-system-symbolic',
+            () => this._launchSettings('bluetooth')
+        ));
+        configureMenuScrolling(menu, 480);
+    }
+
+    // --- 3. Standalone Network / Wired Menu (NetworkManager D-Bus) ---
+
+    _enableNetworkButton() {
+        const btn = new PanelMenu.Button(0.0, 'Network', false);
+        btn.add_style_class_name('top-menubar-right-btn');
+        btn.accessible_role = Atk.Role.MENU;
+        btn.accessible_name = 'Network';
+
+        const icon = new St.Icon({
+            icon_name: 'network-wired-symbolic',
+            style_class: 'system-status-icon',
+        });
+        btn.add_child(icon);
+
+        this._alignRightUnderButton(btn.menu, btn);
+        btn.menu.connect('open-state-changed', (_m, open) => {
+            if (open) {
+                this._rebuildNetworkMenu(btn.menu);
+                this._refreshNetworkState(() => {
+                    if (btn.menu.isOpen)
+                        this._rebuildNetworkMenu(btn.menu);
+                });
+            }
+        });
+
+        this._rebuildNetworkMenu(btn.menu);
+        Main.panel.addToStatusArea('top-menubar-network', btn,
+            Main.panel._rightBox.get_n_children(), 'right');
+        this._netBtn = btn;
+        this._netIcon = icon;
+    }
+
+    _refreshNetworkState(onDone = null) {
+        this._callDaemonJson('GetNetworkState', st => {
+            this._netCache = st;
+            this._updateNetworkIcon();
+            if (this._netBtn && !this._netBtn.menu.isOpen)
+                this._rebuildNetworkMenu(this._netBtn.menu);
+            if (onDone)
+                onDone(st);
+        });
+    }
+
+    _updateNetworkIcon() {
+        if (!this._netIcon)
+            return;
+        const st = this._netCache;
+        if (!st || !st.available || !st.networking_enabled || !st.connected) {
+            this._netIcon.icon_name = 'network-wired-disconnected-symbolic';
+            return;
+        }
+        if (st.primary_type === 'wifi')
+            this._netIcon.icon_name = 'network-wireless-symbolic';
+        else if (st.primary_type === 'tun' || st.primary_type === 'wireguard')
+            this._netIcon.icon_name = 'network-vpn-symbolic';
+        else
+            this._netIcon.icon_name = 'network-wired-symbolic';
+    }
+
+    _networkConnIcon(connType) {
+        if (!connType)
+            return 'network-wired-symbolic';
+        if (connType.includes('wireless') || connType.includes('wifi'))
+            return 'network-wireless-symbolic';
+        if (connType.includes('vpn') || connType.includes('tun') || connType.includes('wireguard'))
+            return 'network-vpn-symbolic';
+        return 'network-wired-symbolic';
+    }
+
+    _rebuildNetworkMenu(menu) {
+        menu.removeAll();
+        const st = this._netCache;
+        const available = Boolean(st?.available);
+
+        const netSwitch = new PopupMenu.PopupSwitchMenuItem('Networking', Boolean(st?.networking_enabled));
+        netSwitch.setSensitive(available);
+        netSwitch.connect('toggled', (_item, state) => {
+            this._callDaemonArgs('SetNetworkingEnabled', '(b)', [state], () => {
+                GLib.timeout_add(GLib.PRIORITY_DEFAULT, 600, () => {
+                    if (this._menubarBox)
+                        this._refreshNetworkState(() => {
+                            if (menu.isOpen)
+                                this._rebuildNetworkMenu(menu);
+                        });
+                    return GLib.SOURCE_REMOVE;
+                });
+            });
+        });
+        menu.addMenuItem(netSwitch);
+
+        if (available && st.has_wifi) {
+            const wifiSwitch = new PopupMenu.PopupSwitchMenuItem('Wi-Fi', Boolean(st.wireless_enabled));
+            wifiSwitch.connect('toggled', (_item, state) => {
+                this._callDaemonArgs('SetWirelessEnabled', '(b)', [state], () => {
+                    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 600, () => {
+                        if (this._menubarBox)
+                            this._refreshNetworkState(() => {
+                                if (menu.isOpen)
+                                    this._rebuildNetworkMenu(menu);
+                            });
+                        return GLib.SOURCE_REMOVE;
+                    });
+                });
+            });
+            menu.addMenuItem(wifiSwitch);
+        }
+
+        menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        const conns = st?.connections ?? [];
+        const devs = st?.devices ?? [];
+        if (!available) {
+            const mi = new PopupMenu.PopupMenuItem('NetworkManager unavailable');
+            mi.setSensitive(false);
+            menu.addMenuItem(mi);
+        } else if (conns.length > 0) {
+            for (const c of conns) {
+                const row = new PopupMenu.PopupBaseMenuItem({
+                    style_class: 'top-menubar-net-item',
+                });
+                row.add_child(makeIcon(this._networkConnIcon(c.conn_type), 'network-wired-symbolic', 16));
+                row.add_child(new St.Label({
+                    text: c.id,
+                    x_expand: true,
+                    y_align: Clutter.ActorAlign.CENTER,
+                }));
+                const toggle = new PopupMenu.Switch(Boolean(c.active));
+                toggle.y_align = Clutter.ActorAlign.CENTER;
+                row.add_child(toggle);
+                row.connect('activate', () => {
+                    const activate = !c.active;
+                    const targetPath = activate ? c.path : c.active_path;
+                    if (!targetPath)
+                        return;
+                    toggle.state = activate;
+                    this._callDaemonArgs('ToggleNetworkConnection', '(sb)', [targetPath, activate], () => {
+                        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 800, () => {
+                            if (this._menubarBox)
+                                this._refreshNetworkState(() => {
+                                    if (menu.isOpen)
+                                        this._rebuildNetworkMenu(menu);
+                                });
+                            return GLib.SOURCE_REMOVE;
+                        });
+                    });
+                });
+                menu.addMenuItem(row);
+            }
+        } else if (devs.length > 0) {
+            for (const d of devs) {
+                const label = d.active_connection_id
+                    ? d.iface + ' — ' + d.active_connection_id
+                    : d.iface + ' — ' + d.state_label;
+                const mi = new PopupMenu.PopupMenuItem(label);
+                mi.setSensitive(false);
+                menu.addMenuItem(mi);
+            }
+        } else {
+            const mi = new PopupMenu.PopupMenuItem('No connections');
+            mi.setSensitive(false);
+            menu.addMenuItem(mi);
+        }
+
+        menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        menu.addMenuItem(this._makeIconMenuItem(
+            'Network Settings…',
+            'preferences-system-symbolic',
+            'emblem-system-symbolic',
+            () => this._launchSettings('network')
+        ));
+        configureMenuScrolling(menu, 480);
+    }
+
+    // --- 4. Standalone Power Mode / Profile Menu (power-profiles-daemon) ---
+
+    _enablePowerProfileButton() {
+        const btn = new PanelMenu.Button(0.0, 'Power Mode', false);
+        btn.add_style_class_name('top-menubar-right-btn');
+        btn.accessible_role = Atk.Role.MENU;
+        btn.accessible_name = 'Power Mode';
+
+        const icon = new St.Icon({
+            icon_name: 'power-profile-balanced-symbolic',
+            style_class: 'system-status-icon',
+        });
+        btn.add_child(icon);
+
+        this._alignRightUnderButton(btn.menu, btn);
+        btn.menu.connect('open-state-changed', (_m, open) => {
+            if (open) {
+                this._rebuildPowerProfileMenu(btn.menu);
+                this._refreshPowerProfileState(() => {
+                    if (btn.menu.isOpen)
+                        this._rebuildPowerProfileMenu(btn.menu);
+                });
+            }
+        });
+
+        this._rebuildPowerProfileMenu(btn.menu);
+        Main.panel.addToStatusArea('top-menubar-power-profile', btn,
+            Main.panel._rightBox.get_n_children(), 'right');
+        this._ppdBtn = btn;
+        this._ppdIcon = icon;
+    }
+
+    _refreshPowerProfileState(onDone = null) {
+        this._callDaemonJson('GetPowerProfileState', st => {
+            this._ppdCache = st;
+            this._updatePowerProfileIcon();
+            if (this._ppdBtn && !this._ppdBtn.menu.isOpen)
+                this._rebuildPowerProfileMenu(this._ppdBtn.menu);
+            if (onDone)
+                onDone(st);
+        });
+    }
+
+    _powerProfileIconName(profile) {
+        if (profile === 'performance')
+            return 'power-profile-performance-symbolic';
+        if (profile === 'power-saver')
+            return 'power-profile-power-saver-symbolic';
+        return 'power-profile-balanced-symbolic';
+    }
+
+    _updatePowerProfileIcon() {
+        if (!this._ppdIcon)
+            return;
+        const active = this._ppdCache?.active_profile || 'balanced';
+        this._ppdIcon.icon_name = this._powerProfileIconName(active);
+    }
+
+    _rebuildPowerProfileMenu(menu) {
+        menu.removeAll();
+        const st = this._ppdCache;
+        const active = st?.active_profile || 'balanced';
+        const available = Boolean(st?.available);
+        const preferredOrder = ['performance', 'balanced', 'power-saver'];
+        const rawProfiles = (st?.profiles && st.profiles.length > 0)
+            ? st.profiles
+            : preferredOrder;
+        const profiles = [...rawProfiles].sort((a, b) => {
+            const ia = preferredOrder.indexOf(a);
+            const ib = preferredOrder.indexOf(b);
+            return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+        });
+
+        const hdr = new PopupMenu.PopupMenuItem('Power Mode', {reactive: false, can_focus: false});
+        hdr.label.add_style_class_name('top-menubar-section-header');
+        menu.addMenuItem(hdr);
+        menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        const labels = {
+            'performance': 'Performance',
+            'balanced': 'Balanced',
+            'power-saver': 'Power Saver',
+        };
+
+        for (const prof of profiles) {
+            const label = labels[prof] || prof;
+            const mi = this._makeIconMenuItem(
+                label,
+                this._powerProfileIconName(prof),
+                'power-profile-balanced-symbolic',
+                () => {
+                    this._callDaemonArgs('SetPowerProfile', '(s)', [prof], ok => {
+                        if (ok) {
+                            if (this._ppdCache)
+                                this._ppdCache.active_profile = prof;
+                            this._updatePowerProfileIcon();
+                        }
+                        this._refreshPowerProfileState();
+                    });
+                }
+            );
+            mi.setOrnament(prof === active ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NO_DOT);
+            mi.setSensitive(available);
+            menu.addMenuItem(mi);
+        }
+
+        if (st?.performance_degraded) {
+            const note = new PopupMenu.PopupMenuItem('Degraded: ' + st.performance_degraded, {reactive: false});
+            note.setSensitive(false);
+            menu.addMenuItem(note);
+        }
+
+        menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        menu.addMenuItem(this._makeIconMenuItem(
+            'Power Settings…',
+            'preferences-system-symbolic',
+            'emblem-system-symbolic',
+            () => this._launchSettings('power')
+        ));
+    }
+
+    // --- 5. Standalone Light / Dark / Night Display Mode Menu ---
+
+    _enableDisplayModeButton() {
+        const btn = new PanelMenu.Button(0.0, 'Display Mode', false);
+        btn.add_style_class_name('top-menubar-right-btn');
+        btn.accessible_role = Atk.Role.MENU;
+        btn.accessible_name = 'Display Mode';
+
+        const icon = new St.Icon({
+            icon_name: 'weather-clear-night-symbolic',
+            style_class: 'system-status-icon',
+        });
+        btn.add_child(icon);
+
+        this._alignRightUnderButton(btn.menu, btn);
+        btn.menu.connect('open-state-changed', (_m, open) => {
+            if (open)
+                this._rebuildDisplayModeMenu(btn.menu);
+        });
+
+        this._rebuildDisplayModeMenu(btn.menu);
+        Main.panel.addToStatusArea('top-menubar-display-mode', btn,
+            Main.panel._rightBox.get_n_children(), 'right');
+        this._displayBtn = btn;
+        this._displayIcon = icon;
+        this._updateDisplayModeUi();
+    }
+
+    _currentDisplayMode() {
+        const nightLight = this._colorSettings?.get_boolean('night-light-enabled') ?? false;
+        if (nightLight)
+            return 'night';
+        const scheme = this._ifaceSettings?.get_string('color-scheme') ?? 'default';
+        return scheme === 'prefer-dark' ? 'dark' : 'light';
+    }
+
+    _setDisplayMode(mode) {
+        try {
+            if (mode === 'light') {
+                this._ifaceSettings?.set_string('color-scheme', 'default');
+                this._colorSettings?.set_boolean('night-light-enabled', false);
+            } else if (mode === 'dark') {
+                this._ifaceSettings?.set_string('color-scheme', 'prefer-dark');
+                this._colorSettings?.set_boolean('night-light-enabled', false);
+            } else if (mode === 'night') {
+                this._ifaceSettings?.set_string('color-scheme', 'prefer-dark');
+                this._colorSettings?.set_boolean('night-light-enabled', true);
+            }
+        } catch (e) {
+            console.warn('top-menubar: failed to set display mode ' + mode + ': ' + e.message);
+            this._callDaemonArgs('SetDisplayMode', '(s)', [mode]);
+        }
+        this._updateDisplayModeUi();
+    }
+
+    _updateDisplayModeUi() {
+        if (!this._displayIcon)
+            return;
+        const mode = this._currentDisplayMode();
+        if (mode === 'night')
+            this._displayIcon.icon_name = 'night-light-symbolic';
+        else if (mode === 'dark')
+            this._displayIcon.icon_name = 'weather-clear-night-symbolic';
+        else
+            this._displayIcon.icon_name = 'weather-clear-symbolic';
+    }
+
+    _rebuildDisplayModeMenu(menu) {
+        menu.removeAll();
+        const current = this._currentDisplayMode();
+
+        const hdr = new PopupMenu.PopupMenuItem('Display Mode', {reactive: false, can_focus: false});
+        hdr.label.add_style_class_name('top-menubar-section-header');
+        menu.addMenuItem(hdr);
+        menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        const modes = [
+            {id: 'light', label: 'Light', icon: 'weather-clear-symbolic'},
+            {id: 'dark', label: 'Dark', icon: 'weather-clear-night-symbolic'},
+            {id: 'night', label: 'Night (Night Light)', icon: 'night-light-symbolic'},
+        ];
+        for (const m of modes) {
+            const mi = this._makeIconMenuItem(
+                m.label,
+                m.icon,
+                'weather-clear-symbolic',
+                () => this._setDisplayMode(m.id)
+            );
+            mi.setOrnament(m.id === current ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NO_DOT);
+            menu.addMenuItem(mi);
+        }
+
+        menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        menu.addMenuItem(this._makeIconMenuItem(
+            'Display Settings…',
+            'preferences-system-symbolic',
+            'emblem-system-symbolic',
+            () => this._launchSettings('display')
+        ));
+    }
+
+    // --- 6. Expanded Power Menu (flush 0px right edge) ---
+
+    _isDndEnabled() {
+        if (!this._notifSettings)
+            return false;
+        return !this._notifSettings.get_boolean('show-banners');
+    }
+
+    _setDndEnabled(enabled) {
+        try {
+            this._notifSettings?.set_boolean('show-banners', !enabled);
+        } catch (e) {
+            this._callDaemonArgs('SetDnd', '(b)', [enabled]);
+        }
+    }
+
+    _updateDndUi() {
+        if (this._dndSwitchItem)
+            this._dndSwitchItem.setToggleState(this._isDndEnabled());
+    }
 
     _enablePowerButton() {
-        const qs = Main.panel.statusArea.quickSettings;
-        const sys = qs?._system;
-        const item = sys?._systemItem;
-        if (!item || this._powerBtn)
+        if (this._powerBtn)
             return;
-        this._pbSaved = {itemVisible: item.visible, sysVisible: sys.visible};
-        item.visible = false;
-        sys.visible = false;
-
         const btn = new PanelMenu.Button(0.0, 'Power', false);
+        btn.add_style_class_name('top-menubar-right-btn');
+        btn.add_style_class_name('top-menubar-power-btn');
+        btn.accessible_role = Atk.Role.MENU;
+        btn.accessible_name = 'Power';
         btn.add_child(new St.Icon({
             icon_name: 'system-shutdown-symbolic',
             style_class: 'system-status-icon',
         }));
+
+        btn.menu.actor.add_style_class_name('top-menubar-power-menu');
         const rebuild = () => {
             btn.menu.removeAll();
-            for (const orig of item.menu._getMenuItems()) {
-                if (orig instanceof PopupMenu.PopupSeparatorMenuItem) {
-                    btn.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-                    continue;
+            this._dndSwitchItem = null;
+            const actions = SystemActions.getDefault();
+
+            btn.menu.addMenuItem(this._makeIconMenuItem(
+                'Settings',
+                'preferences-system-symbolic',
+                'emblem-system-symbolic',
+                () => this._launchSettings()
+            ));
+            btn.menu.addMenuItem(this._makeIconMenuItem(
+                'Lock',
+                'system-lock-screen-symbolic',
+                'changes-prevent-symbolic',
+                () => {
+                    try {
+                        if (Main.screenShield?.lock)
+                            Main.screenShield.lock(true);
+                        else
+                            actions.activateLockScreen();
+                    } catch (e) {
+                        console.warn('top-menubar: Lock failed: ' + e.message);
+                    }
                 }
-                if (!orig.visible || !orig.label)
-                    continue;
-                const mi = new PopupMenu.PopupMenuItem(orig.label.text);
-                mi.connect('activate', () => orig.activate(Clutter.get_current_event()));
-                btn.menu.addMenuItem(mi);
-            }
+            ));
+            btn.menu.addMenuItem(this._makeIconMenuItem(
+                'Screenshot',
+                'camera-photo-symbolic',
+                'applets-screenshooter-symbolic',
+                () => {
+                    try {
+                        Main.screenshotUI?.open();
+                    } catch (e) {
+                        console.warn('top-menubar: Screenshot failed: ' + e.message);
+                    }
+                }
+            ));
+
+            const dndItem = new PopupMenu.PopupSwitchMenuItem('Do Not Disturb', this._isDndEnabled());
+            dndItem.connect('toggled', (_item, state) => this._setDndEnabled(state));
+            this._dndSwitchItem = dndItem;
+            btn.menu.addMenuItem(dndItem);
+
+            btn.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+            btn.menu.addMenuItem(this._makeIconMenuItem(
+                'Suspend',
+                'media-playback-pause-symbolic',
+                'weather-clear-night-symbolic',
+                () => actions.activateSuspend()
+            ));
+            btn.menu.addMenuItem(this._makeIconMenuItem(
+                'Log Out',
+                'system-log-out-symbolic',
+                'application-exit-symbolic',
+                () => actions.activateLogout()
+            ));
+            btn.menu.addMenuItem(this._makeIconMenuItem(
+                'Restart',
+                'system-reboot-symbolic',
+                'view-refresh-symbolic',
+                () => actions.activateRestart()
+            ));
+
+            // Power Off separated by a divider line
+            btn.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+            btn.menu.addMenuItem(this._makeIconMenuItem(
+                'Power Off',
+                'system-shutdown-symbolic',
+                'system-shutdown-symbolic',
+                () => actions.activatePowerOff()
+            ));
         };
+
         btn.menu.connect('open-state-changed', (_m, open) => {
             if (open)
                 rebuild();
@@ -925,19 +2085,6 @@ export default class TopMenubarExtension extends Extension {
         Main.panel.addToStatusArea('top-menubar-power', btn,
             Main.panel._rightBox.get_n_children(), 'right');
         this._powerBtn = btn;
-    }
-
-    _disablePowerButton() {
-        if (!this._powerBtn)
-            return;
-        this._powerBtn.destroy();
-        this._powerBtn = null;
-        const sys = Main.panel.statusArea.quickSettings?._system;
-        if (sys && this._pbSaved) {
-            sys._systemItem.visible = this._pbSaved.itemVisible;
-            sys.visible = this._pbSaved.sysVisible;
-        }
-        this._pbSaved = null;
     }
 
     // --- Focused GTK App Menus (org.gtk.Menus / org.gtk.Actions) ---
@@ -1120,3 +2267,4 @@ export default class TopMenubarExtension extends Extension {
         }
     }
 }
+
