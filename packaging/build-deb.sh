@@ -15,7 +15,7 @@ UUID=top-menubar@webaugur.com
 SRC="$REPO/extension"
 DAEMON="$REPO/daemon"
 ARCH="$(dpkg --print-architecture)"
-DEBVER="${TOPMENUBAR_DEBVER:-2.2-3}"
+DEBVER="${TOPMENUBAR_DEBVER:-2.2-4}"
 EXTDIR=/usr/share/gnome-shell/extensions/$UUID
 ROOT="${TMPDIR:-/tmp}/$PKG-root"
 
@@ -74,6 +74,14 @@ EOF
 
 cat > "$ROOT/usr/share/doc/$PKG/changelog.Debian" <<EOF
 $PKG ($DEBVER) stable; urgency=medium
+
+  * 2.2-4: Recent Documents is a flyout always at the top of the Ammonite
+    (Favorites) menu, with a separator below it, instead of sitting at the
+    bottom (David). Clicking the Recent Documents row opens recent:/// in
+    Ammonite Files (navigating the focused Ammonite window when there is one,
+    otherwise via ammonite-menubar-daemon -> ammonite-shell) and closes the
+    menu; hovering still opens the flyout, and items inside the flyout still
+    open their files.
 
   * 2.2-3: the Power menu is clickable in the extreme upper-right corner pixel
     (David t798u). A cursor slammed into that corner is clamped to the right

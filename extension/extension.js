@@ -634,7 +634,15 @@ class FlyoutSubMenuItem extends PopupMenu.PopupBaseMenuItem {
         } catch (_e) {}
     }
 
-    activate(_event) {
+    activate(event) {
+        // 2.2-4: a flyout row may act as a normal menu entry on click
+        // (Recent Documents opens recent:/// in Ammonite Files); hovering
+        // still opens its flyout.
+        if (this.onActivateClick) {
+            this.onActivateClick();
+            this.emit('activate', event);
+            return;
+        }
         // Click / Enter: open immediately; never collapse an open flyout.
         if (!this.menu.isOpen)
             this.openFlyout(false);
@@ -655,7 +663,10 @@ class FlyoutSubMenuItem extends PopupMenu.PopupBaseMenuItem {
         }
         if ((symbol === Clutter.KEY_Return || symbol === Clutter.KEY_KP_Enter ||
              symbol === Clutter.KEY_space)) {
-            this.openFlyout(true);
+            if (this.onActivateClick)
+                this.activate(event);
+            else
+                this.openFlyout(true);
             return Clutter.EVENT_STOP;
         }
         return super.vfunc_key_press_event(event);
@@ -1388,7 +1399,8 @@ export default class TopMenubarExtension extends Extension {
         // If focused window is Ammonite Files with win.slot.open-location, navigate it directly
         const slotOpen = this._resolve('win.slot.open-location');
         if (slotOpen && (uri.startsWith('file://') || uri.startsWith('trash:') ||
-                uri.startsWith('computer:') || uri.startsWith('network:'))) {
+                uri.startsWith('computer:') || uri.startsWith('network:') ||
+                uri.startsWith('recent:'))) {
             try {
                 slotOpen.group.activate_action(slotOpen.name, new GLib.Variant('s', uri));
                 return;
@@ -1685,8 +1697,7 @@ export default class TopMenubarExtension extends Extension {
             }
         }
 
-        // 6. Recent Documents (instant open from pre-parsed mtime-cached daemon list)
-        menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        // 6. Recent Documents is built below and pinned to the top (2.2-4).
         const recentSub = new FlyoutSubMenuItem('Recent Documents', true);
         recentSub.icon.icon_name = 'document-open-recent-symbolic';
         recentSub.add_style_class_name('top-menubar-item');
@@ -1714,7 +1725,12 @@ export default class TopMenubarExtension extends Extension {
                 () => this._callDaemonBool('ClearRecent')
             ));
         }
-        menu.addMenuItem(recentSub);
+        // 2.2-4 (David): Recent Documents is a flyout always at the top of the
+        // Ammonite menu. Clicking the row itself opens recent:/// in Ammonite
+        // Files and closes the menu; hovering still opens the flyout.
+        recentSub.onActivateClick = () => this._openUri('recent:///');
+        menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem(), 0);
+        menu.addMenuItem(recentSub, 0);
         this._setupFlyouts(menu);
     }
 
