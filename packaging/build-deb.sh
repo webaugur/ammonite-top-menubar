@@ -15,7 +15,7 @@ UUID=top-menubar@webaugur.com
 SRC="$REPO/extension"
 DAEMON="$REPO/daemon"
 ARCH="$(dpkg --print-architecture)"
-DEBVER="${TOPMENUBAR_DEBVER:-2.2-4}"
+DEBVER="${TOPMENUBAR_DEBVER:-2.2-5}"
 EXTDIR=/usr/share/gnome-shell/extensions/$UUID
 ROOT="${TMPDIR:-/tmp}/$PKG-root"
 
@@ -75,6 +75,7 @@ EOF
 cat > "$ROOT/usr/share/doc/$PKG/changelog.Debian" <<EOF
 $PKG ($DEBVER) stable; urgency=medium
 
+  * 2.2-5: Top bar, panel menus and Ubuntu Dock follow GNOME Light/Dark; gtk-theme paired with color-scheme
   * 2.2-4: Recent Documents is a flyout always at the top of the Ammonite
     (Favorites) menu, with a separator below it, instead of sitting at the
     bottom (David). Clicking the Recent Documents row opens recent:/// in

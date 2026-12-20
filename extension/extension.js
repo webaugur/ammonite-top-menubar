@@ -1021,6 +1021,7 @@ export default class TopMenubarExtension extends Extension {
         this._flyoutKeyId = 0;
 
         this._initSystemSettings();
+        this._syncLightDarkUi();
         this._hideQuickSettings();
         this._enableRightControls();
 
@@ -1113,6 +1114,7 @@ export default class TopMenubarExtension extends Extension {
         }
         this._disableRightControls();
         this._teardownSystemSettings();
+        Main.uiGroup.remove_style_class_name('ammonite-light-mode');
         this._restoreQuickSettings();
 
         if (this._extStateId) {
@@ -1836,7 +1838,10 @@ export default class TopMenubarExtension extends Extension {
             this._ifaceSettings = new Gio.Settings({schema_id: 'org.gnome.desktop.interface'});
             this._settingsSigIds.push([
                 this._ifaceSettings,
-                this._ifaceSettings.connect('changed::color-scheme', () => this._updateDisplayModeUi()),
+                this._ifaceSettings.connect('changed::color-scheme', () => {
+                    this._updateDisplayModeUi();
+                    this._syncLightDarkUi();
+                }),
             ]);
         } catch (_e) {
             this._ifaceSettings = null;
@@ -2776,6 +2781,62 @@ export default class TopMenubarExtension extends Extension {
         this._displayBtn = btn;
         this._displayIcon = icon;
         this._updateDisplayModeUi();
+    }
+
+    // --- 2.2-5: top bar, panel menus and Ubuntu Dock follow GNOME Light/Dark ---
+    // Ubuntu's GNOME Shell picks its stylesheet from org.gnome.shell.ubuntu
+    // color-scheme (shellColorScheme), not from the desktop color-scheme, so the
+    // panel, menus and dock stayed on Yaru's dark stylesheet. Mirror the desktop
+    // scheme into the Ubuntu key, and add ammonite-light-mode to Main.uiGroup in
+    // Light mode so stylesheet.css can also force the light look.
+    _syncLightDarkUi() {
+        let scheme = 'default';
+        try {
+            scheme = this._ifaceSettings?.get_string('color-scheme') ?? 'default';
+        } catch (_e) {}
+        const dark = scheme === 'prefer-dark';
+        if (dark)
+            Main.uiGroup.remove_style_class_name('ammonite-light-mode');
+        else if (!Main.uiGroup.has_style_class_name('ammonite-light-mode'))
+            Main.uiGroup.add_style_class_name('ammonite-light-mode');
+        try {
+            if (this._ubuntuShellSettings === undefined) {
+                const src = Gio.SettingsSchemaSource.get_default();
+                this._ubuntuShellSettings = src?.lookup('org.gnome.shell.ubuntu', true)
+                    ? new Gio.Settings({schema_id: 'org.gnome.shell.ubuntu'}) : null;
+            }
+            const want = dark ? 'prefer-dark' : 'prefer-light';
+            if (this._ubuntuShellSettings && this._ubuntuShellSettings.get_string('color-scheme') !== want)
+                this._ubuntuShellSettings.set_string('color-scheme', want);
+        } catch (e) {
+            console.warn('top-menubar: shell color-scheme sync failed: ' + e.message);
+        }
+        this._syncGtkTheme(dark);
+    }
+
+    // GTK3 apps and Qt (gtk3 platform theme) follow gtk-theme, so pair it with
+    // the scheme: <base> <-> <base>-dark, only when the target theme exists.
+    _syncGtkTheme(dark) {
+        try {
+            const cur = this._ifaceSettings?.get_string('gtk-theme');
+            if (!cur)
+                return;
+            const exists = name => [GLib.build_filenamev([GLib.get_user_data_dir(), 'themes', name]),
+                GLib.build_filenamev([GLib.get_home_dir(), '.themes', name]),
+                '/usr/share/themes/' + name].some(p => GLib.file_test(p, GLib.FileTest.IS_DIR));
+            let want = cur;
+            if (dark && !cur.endsWith('-dark') && exists(cur + '-dark'))
+                want = cur + '-dark';
+            else if (!dark && cur.endsWith('-dark')) {
+                const base = cur.slice(0, -'-dark'.length);
+                if (exists(base))
+                    want = base;
+            }
+            if (want !== cur)
+                this._ifaceSettings.set_string('gtk-theme', want);
+        } catch (e) {
+            console.warn('top-menubar: gtk-theme sync failed: ' + e.message);
+        }
     }
 
     _currentDisplayMode() {

@@ -291,3 +291,108 @@
 .top-menubar-flyout-parent:open {
   background-color: rgba(255, 255, 255, 0.12);
 }
+
+
+/* 2.2-5: Light mode for the GNOME Shell top bar, panel menus and Ubuntu Dock.
+   ammonite-light-mode is set on Main.uiGroup while org.gnome.desktop.interface
+   color-scheme is not prefer-dark. Dark mode is untouched. */
+.ammonite-light-mode #panel {
+  background-color: #ffffff;
+  color: #222222;
+  box-shadow: inset 0 -0.5px 0 0 rgba(34, 34, 34, 0.1);
+}
+.ammonite-light-mode #panel .panel-button,
+.ammonite-light-mode #panel .panel-button StLabel,
+.ammonite-light-mode #panel .panel-button StIcon,
+.ammonite-light-mode #panel .clock {
+  color: #222222;
+}
+.ammonite-light-mode #panel .panel-button:hover,
+.ammonite-light-mode #panel .panel-button:focus {
+  background-color: rgba(34, 34, 34, 0.10);
+  box-shadow: none;
+}
+.ammonite-light-mode #panel .panel-button:active,
+.ammonite-light-mode #panel .panel-button:checked,
+.ammonite-light-mode #panel .panel-button:active:hover,
+.ammonite-light-mode #panel .panel-button:checked:hover {
+  background-color: rgba(34, 34, 34, 0.18);
+  box-shadow: none;
+}
+
+.ammonite-light-mode .popup-menu,
+.ammonite-light-mode .popup-menu-content,
+.ammonite-light-mode .popup-menu-boxpointer {
+  color: #222222;
+}
+.ammonite-light-mode .popup-menu-content {
+  background-color: #ffffff;
+  border-color: #dedede;
+}
+.ammonite-light-mode .popup-menu-item {
+  color: #222222;
+}
+.ammonite-light-mode .popup-menu-item:hover,
+.ammonite-light-mode .popup-menu-item:focus,
+.ammonite-light-mode .popup-menu-item:selected {
+  background-color: rgba(34, 34, 34, 0.08);
+  color: #222222;
+}
+.ammonite-light-mode .popup-menu-item:active,
+.ammonite-light-mode .popup-menu-item:checked {
+  background-color: rgba(34, 34, 34, 0.14);
+  color: #222222;
+}
+.ammonite-light-mode .popup-menu-item:insensitive {
+  color: rgba(34, 34, 34, 0.45);
+}
+.ammonite-light-mode .popup-separator-menu-item .popup-separator-menu-item-separator {
+  background-color: rgba(34, 34, 34, 0.12);
+}
+.ammonite-light-mode .popup-sub-menu,
+.ammonite-light-mode .top-menubar-flyout-content {
+  background-color: #ffffff;
+  color: #222222;
+}
+.ammonite-light-mode .top-menubar-flyout-parent:open {
+  background-color: rgba(34, 34, 34, 0.10);
+}
+
+.ammonite-light-mode .quick-settings {
+  background-color: #ffffff;
+  color: #222222;
+}
+.ammonite-light-mode .quick-toggle,
+.ammonite-light-mode .quick-toggle-has-menu,
+.ammonite-light-mode .quick-menu-toggle {
+  background-color: rgba(34, 34, 34, 0.07);
+  color: #222222;
+}
+.ammonite-light-mode .quick-toggle .quick-toggle-subtitle {
+  color: rgba(34, 34, 34, 0.7);
+}
+.ammonite-light-mode .quick-toggle:checked,
+.ammonite-light-mode .quick-menu-toggle:checked {
+  color: #ffffff;
+}
+
+/* Sliders (panel inline volume slider and menu sliders) */
+.ammonite-light-mode .slider {
+  color: rgba(34, 34, 34, 0.25);
+  -barlevel-active-background-color: #222222;
+  -barlevel-background-color: rgba(34, 34, 34, 0.2);
+}
+
+/* Ubuntu Dock */
+.ammonite-light-mode #dashtodockContainer #dash .dash-background,
+.ammonite-light-mode #dashtodockContainer.extended #dash .dash-background {
+  background-color: rgba(245, 245, 245, 0.92);
+  border: 1px solid rgba(34, 34, 34, 0.12);
+}
+.ammonite-light-mode #dashtodockContainer #dash .dash-separator {
+  background-color: rgba(34, 34, 34, 0.15);
+}
+.ammonite-light-mode #dashtodockContainer .show-apps .overview-icon,
+.ammonite-light-mode #dashtodockContainer .app-well-app .overview-icon {
+  color: #1e1e1e;
+}
