@@ -15,7 +15,7 @@ UUID=top-menubar@webaugur.com
 SRC="$REPO/extension"
 DAEMON="$REPO/daemon"
 ARCH="$(dpkg --print-architecture)"
-DEBVER="${TOPMENUBAR_DEBVER:-2.2-9}"
+DEBVER="${TOPMENUBAR_DEBVER:-2.2-10}"
 EXTDIR=/usr/share/gnome-shell/extensions/$UUID
 ROOT="${TMPDIR:-/tmp}/$PKG-root"
 
@@ -74,6 +74,10 @@ EOF
 
 cat > "$ROOT/usr/share/doc/$PKG/changelog.Debian" <<EOF
 $PKG ($DEBVER) stable; urgency=medium
+
+  * 2.2-10: switching from the top-left Ammonite menu to Applications by hover
+    is instant again; menus switch by pointer position instead of relying only
+    on the ENTER crossing event (#9).
 
   * 2.2-9: top-left Ammonite menu drops Open Parent, and shows Back/Forward
     only when the focused Ammonite Files window is a browser-mode window

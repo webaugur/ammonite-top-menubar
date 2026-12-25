@@ -1099,6 +1099,9 @@ export default class TopMenubarExtension extends Extension {
 
         this._installFlyoutKeyHandler();
 
+        // 2.2-10: hover-switch between top menubar menus by pointer position
+        this._installMenubarHoverSwitch();
+
         this._focusId = global.display.connect('notify::focus-window', () => this._sync());
         this._sync();
     }
@@ -1109,6 +1112,7 @@ export default class TopMenubarExtension extends Extension {
             this._cornerClickId = 0;
         }
         this._removeFlyoutKeyHandler();
+        this._removeMenubarHoverSwitch();
         this._closeAllFlyouts();
         this._restorePins();
         this._setAbsorbing(false);
@@ -1225,6 +1229,110 @@ export default class TopMenubarExtension extends Extension {
             }
             return Clutter.EVENT_PROPAGATE;
         });
+    }
+
+    // --- 2.2-10: instant hover switching between top menubar menus ---
+    // GNOME Shell switches menus on hover only from an ENTER crossing event on
+    // the panel button (PopupMenuManager._onCapturedEvent). The Ammonite menu
+    // hosts its flyout actors (Mountable Volumes, Recent Documents) inside its
+    // own BoxPointer with clip_to_allocation = false. While the pointer travels
+    // from the Ammonite button to Applications, the crossing into the
+    // Applications button can be swallowed by those extra reactive children, so
+    // the button shows its hover highlight but no ENTER reaches the menu
+    // manager and the Ammonite menu stays open until a later crossing.
+    // Switching by pointer position on every pointer motion/crossing does not
+    // depend on that ENTER, so the menu under the pointer opens immediately.
+    _menubarButtons() {
+        const buttons = [];
+        if (this._favBtn)
+            buttons.push(this._favBtn);
+        if (this._appsBtn)
+            buttons.push(this._appsBtn);
+        for (const b of this._buttons ?? [])
+            buttons.push(b);
+        return buttons;
+    }
+
+    _switchMenubarMenuUnderPointer() {
+        if (this._switchingMenubar)
+            return;
+        const buttons = this._menubarButtons();
+        const openBtn = buttons.find(b => b.menu?.isOpen);
+        if (!openBtn)
+            return;
+        const [px, py] = global.get_pointer();
+        for (const b of buttons) {
+            if (b === openBtn || !b.mapped || !b.menu || b.menu.isOpen)
+                continue;
+            if (!rectContains(stageRect(b), px, py))
+                continue;
+            this._switchingMenubar = true;
+            try {
+                openBtn.menu._tmFlyouts?.closeAll();
+                b.menu.open();
+            } finally {
+                this._switchingMenubar = false;
+            }
+            return;
+        }
+    }
+
+    _installMenubarHoverSwitch() {
+        if (this._menubarHoverSwitchId)
+            return;
+        this._switchingMenubar = false;
+        // Stage captured-events do not reach listeners reliably while a menu
+        // holds the modal grab, so listen on each top-level menu actor too
+        // (flyout actors are children of it, so their events pass there).
+        this._menubarHoverSwitchId = global.stage.connect('captured-event', this._onMenubarPointerEvent.bind(this));
+        this._menubarHoverActors = [];
+        this._bindMenubarMenuActors();
+    }
+
+    _onMenubarPointerEvent(_actor, event) {
+        const t = event.type();
+        if (t === Clutter.EventType.MOTION || t === Clutter.EventType.ENTER ||
+            t === Clutter.EventType.LEAVE) {
+            try {
+                this._switchMenubarMenuUnderPointer();
+            } catch (_e) {}
+        }
+        return Clutter.EVENT_PROPAGATE;
+    }
+
+    _bindMenubarMenuActors() {
+        for (const b of this._menubarButtons()) {
+            const actor = b.menu?.actor;
+            if (!actor || actor._tmHoverSwitchBound)
+                continue;
+            try {
+                const id = actor.connect('captured-event', this._onMenubarPointerEvent.bind(this));
+                actor._tmHoverSwitchBound = true;
+                this._menubarHoverActors.push([actor, id]);
+                actor.connect('destroy', () => {
+                    actor._tmHoverSwitchBound = false;
+                });
+            } catch (_e) {
+                // menu actor already disposed (app menu buttons are rebuilt)
+                actor._tmHoverSwitchBound = true;
+            }
+        }
+    }
+
+    _removeMenubarHoverSwitch() {
+        if (this._menubarHoverSwitchId) {
+            try {
+                global.stage.disconnect(this._menubarHoverSwitchId);
+            } catch (_e) {}
+            this._menubarHoverSwitchId = 0;
+        }
+        for (const [actor, id] of this._menubarHoverActors ?? []) {
+            try {
+                actor.disconnect(id);
+                actor._tmHoverSwitchBound = false;
+            } catch (_e) {}
+        }
+        this._menubarHoverActors = [];
     }
 
     _removeFlyoutKeyHandler() {
@@ -3411,6 +3519,7 @@ export default class TopMenubarExtension extends Extension {
             });
             this._appMenusBox.add_child(button.container);
             Main.panel.menuManager.addMenu(button.menu);
+            this._bindMenubarMenuActors?.();
             this._buttons.push(button);
         }
     }
