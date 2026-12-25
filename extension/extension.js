@@ -16,6 +16,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import * as Slider from 'resource:///org/gnome/shell/ui/slider.js';
+import * as ShellMountOperation from 'resource:///org/gnome/shell/ui/shellMountOperation.js';
 import * as SystemActions from 'resource:///org/gnome/shell/misc/systemActions.js';
 import * as Volume from 'resource:///org/gnome/shell/ui/status/volume.js';
 
@@ -1092,6 +1093,9 @@ export default class TopMenubarExtension extends Extension {
         // Connect to shared Rust D-Bus backend (ammonite-menubar-daemon)
         this._initDaemon();
 
+        // Watch unmounted mountable volumes for the Ammonite menu submenu (#6)
+        this._initVolumeMonitor();
+
         this._installFlyoutKeyHandler();
 
         this._focusId = global.display.connect('notify::focus-window', () => this._sync());
@@ -1107,6 +1111,7 @@ export default class TopMenubarExtension extends Extension {
         this._closeAllFlyouts();
         this._restorePins();
         this._setAbsorbing(false);
+        this._teardownVolumeMonitor();
         this._teardownDaemon();
         if (this._rightBoxAddedId) {
             try {
@@ -1730,13 +1735,120 @@ export default class TopMenubarExtension extends Extension {
                 () => this._callDaemonBool('ClearRecent')
             ));
         }
-        // 2.2-4 (David): Recent Documents is a flyout always at the top of the
+        // 2.2-4 (David): Recent Documents is a flyout near the top of the
         // Ammonite menu. Clicking the row itself opens recent:/// in Ammonite
         // Files and closes the menu; hovering still opens the flyout.
         recentSub.onActivateClick = () => this._openUri('recent:///');
         menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem(), 0);
         menu.addMenuItem(recentSub, 0);
+        // 2.2-7 (David, #6): Mountable Volumes flyout at the very top of the
+        // Ammonite menu so unmounted disks can be mounted directly.
+        menu.addMenuItem(this._buildMountableVolumesSubmenu(), 0);
         this._setupFlyouts(menu);
+    }
+
+    _initVolumeMonitor() {
+        this._volumeMonitor = Gio.VolumeMonitor.get();
+        const onChange = () => {
+            this._refreshPlacesCache();
+            if (this._favBtn?.menu?.isOpen)
+                this._rebuildFavoritesMenu(this._favBtn.menu);
+        };
+        this._volMonitorIds = [
+            'volume-added',
+            'volume-removed',
+            'volume-changed',
+            'mount-added',
+            'mount-removed',
+        ].map(sig => this._volumeMonitor.connect(sig, onChange));
+    }
+
+    _teardownVolumeMonitor() {
+        if (this._volumeMonitor && this._volMonitorIds) {
+            for (const id of this._volMonitorIds) {
+                try {
+                    this._volumeMonitor.disconnect(id);
+                } catch (_e) {}
+            }
+        }
+        this._volMonitorIds = null;
+        this._volumeMonitor = null;
+    }
+
+    _buildMountableVolumesSubmenu() {
+        const sub = new FlyoutSubMenuItem('Mountable Volumes', true);
+        sub.icon.icon_name = 'drive-removable-media-symbolic';
+        sub.add_style_class_name('top-menubar-item');
+        sub.accessible_role = Atk.Role.MENU;
+        sub.accessible_name = 'Mountable Volumes';
+
+        const vm = this._volumeMonitor ?? Gio.VolumeMonitor.get();
+        let volumes = [];
+        try {
+            volumes = vm.get_volumes().filter(v => v.can_mount() && !v.get_mount());
+        } catch (_e) {
+            volumes = [];
+        }
+        volumes.sort((a, b) => (a.get_name() ?? '').localeCompare(b.get_name() ?? ''));
+
+        if (volumes.length === 0) {
+            const empty = new PopupMenu.PopupMenuItem('No Unmounted Volumes');
+            empty.setSensitive(false);
+            sub.menu.addMenuItem(empty);
+            return sub;
+        }
+
+        for (const vol of volumes) {
+            const rawName = vol.get_name() || 'Unnamed Volume';
+            const dev = vol.get_identifier('unix-device');
+            const label = dev && !rawName.includes(dev) ? `${rawName} (${dev})` : rawName;
+
+            const item = new PopupMenu.PopupMenuItem(label);
+            item.add_style_class_name('top-menubar-item');
+            item.accessible_role = Atk.Role.MENU_ITEM;
+            item.accessible_name = `Mount ${label}`;
+
+            let iconWidget;
+            const gicon = vol.get_icon();
+            if (gicon) {
+                iconWidget = new St.Icon({
+                    gicon,
+                    fallback_icon_name: 'drive-harddisk-symbolic',
+                    icon_size: 16,
+                    style_class: 'top-menubar-item-icon',
+                    y_align: Clutter.ActorAlign.CENTER,
+                });
+            } else {
+                iconWidget = makeIcon('drive-harddisk-symbolic', 'drive-harddisk-symbolic', 16);
+            }
+            item.insert_child_at_index(iconWidget, 1);
+
+            item.connect('activate', () => this._mountVolume(vol, rawName));
+            sub.menu.addMenuItem(item);
+        }
+        return sub;
+    }
+
+    _mountVolume(vol, label) {
+        let mountOp = null;
+        try {
+            mountOp = new ShellMountOperation.ShellMountOperation(vol).mountOp;
+        } catch (_e) {
+            mountOp = null;
+        }
+        vol.mount(Gio.MountMountFlags.NONE, mountOp, null, (v, res) => {
+            try {
+                v.mount_finish(res);
+                const mount = v.get_mount();
+                const root = mount?.get_root();
+                if (root)
+                    this._openUri(root.get_uri());
+                this._refreshPlacesCache();
+            } catch (e) {
+                if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.FAILED_HANDLED))
+                    Main.notifyError(`Unable to mount “${label}”`, e.message ?? String(e));
+            }
+        });
     }
 
     // --- Applications Button (flush 0px left popup, wheel-scrollable submenus) ---

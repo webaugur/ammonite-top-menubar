@@ -15,7 +15,7 @@ UUID=top-menubar@webaugur.com
 SRC="$REPO/extension"
 DAEMON="$REPO/daemon"
 ARCH="$(dpkg --print-architecture)"
-DEBVER="${TOPMENUBAR_DEBVER:-2.2-6}"
+DEBVER="${TOPMENUBAR_DEBVER:-2.2-7}"
 EXTDIR=/usr/share/gnome-shell/extensions/$UUID
 ROOT="${TMPDIR:-/tmp}/$PKG-root"
 
