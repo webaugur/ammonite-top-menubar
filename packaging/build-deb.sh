@@ -15,7 +15,7 @@ UUID=top-menubar@webaugur.com
 SRC="$REPO/extension"
 DAEMON="$REPO/daemon"
 ARCH="$(dpkg --print-architecture)"
-DEBVER="${TOPMENUBAR_DEBVER:-2.2-7}"
+DEBVER="${TOPMENUBAR_DEBVER:-2.2-8}"
 EXTDIR=/usr/share/gnome-shell/extensions/$UUID
 ROOT="${TMPDIR:-/tmp}/$PKG-root"
 
@@ -74,6 +74,18 @@ EOF
 
 cat > "$ROOT/usr/share/doc/$PKG/changelog.Debian" <<EOF
 $PKG ($DEBVER) stable; urgency=medium
+
+  * 2.2-8: Power menu (and Power Mode / Display Mode) visible again on the
+    1366px top panel (#7). GNOME Shell gives the panel right box at most half
+    the panel width (683px on 1366px); enabling ammonite-tv-remote made the
+    right-side indicators need ~827px, so Power Mode, Display Mode and Power
+    were drawn past the right screen edge. The extension now watches
+    _rightBox notify::allocation and, when the box is narrower than its natural
+    width, re-allocates it at its natural width growing left into the empty
+    space between the left menus and the right indicators (never past the left
+    box), keeping Power flush with the right screen edge. Right-side items now
+    flow freely from the right toward the left instead of being confined to the
+    right half. The hook is disconnected and the panel relaid out on disable.
 
   * 2.2-6: keyboard layout switcher in the top bar shows its full short name
     (en, fr, de, chr) instead of ".." (#5). GNOME Shell 50 St.Labels ellipsize

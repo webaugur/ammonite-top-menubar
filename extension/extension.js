@@ -1027,6 +1027,7 @@ export default class TopMenubarExtension extends Extension {
         this._hideQuickSettings();
         this._fixKeyboardIndicator();
         this._enableRightControls();
+        this._installRightBoxFit();
 
         // Unified top menubar root container at 0px left, 0px top with MENU_BAR a11y role
         this._menubarBox = new St.BoxLayout({
@@ -1119,6 +1120,7 @@ export default class TopMenubarExtension extends Extension {
             } catch (_e) {}
             this._rightBoxAddedId = 0;
         }
+        this._uninstallRightBoxFit();
         this._disableRightControls();
         this._teardownSystemSettings();
         Main.uiGroup.remove_style_class_name('ammonite-light-mode');
@@ -2189,6 +2191,80 @@ export default class TopMenubarExtension extends Extension {
             this._refreshVolumeFromDaemon();
         this._updateDisplayModeUi();
         this._updateDndUi();
+    }
+
+    // --- Right box overflow: keep Power Mode / Display Mode / Power on screen ---
+    // GNOME Shell's panel gives _rightBox at most half the panel width
+    // (sideWidth = allocWidth / 2) and right-aligns it. When the right-side
+    // indicators need more than that (1366px panel: half is 683px), the box is
+    // narrower than its contents and the rightmost items (Power Mode, Display
+    // Mode, Power) end up past the right screen edge. David: "items should flow
+    // from the right to the left freely and not be restricted only to the right
+    // half of the screen." So whenever the panel allocates the right box
+    // narrower than its natural width, re-allocate it at its natural width,
+    // growing left into the empty space between the left menus and the right
+    // indicators (never past the left box) and keeping its right edge on the
+    // screen edge (ammonite-top-menubar#7).
+    _fitRightBoxToContents() {
+        if (this._fittingRightBox)
+            return;
+        const panel = Main.panel;
+        const rb = panel?._rightBox;
+        if (!rb || !rb.has_allocation() || !panel.has_allocation())
+            return;
+        if (rb.get_text_direction() === Clutter.TextDirection.RTL)
+            return;
+        const panelBox = panel.get_allocation_box();
+        const panelW = panelBox.x2 - panelBox.x1;
+        const box = rb.get_allocation_box();
+        const curW = box.x2 - box.x1;
+        const [, natW] = rb.get_preferred_width(-1);
+        if (natW <= curW + 1)
+            return;
+        let x1 = Math.max(0, Math.floor(panelW - natW));
+        const lb = panel._leftBox;
+        if (lb?.has_allocation()) {
+            const lbBox = lb.get_allocation_box();
+            x1 = Math.max(x1, Math.ceil(lbBox.x2) + 6);
+        }
+        if (x1 >= box.x1)
+            return;
+        const childBox = new Clutter.ActorBox();
+        childBox.x1 = x1;
+        childBox.y1 = box.y1;
+        childBox.x2 = panelW;
+        childBox.y2 = box.y2;
+        this._fittingRightBox = true;
+        try {
+            rb.allocate(childBox);
+        } finally {
+            this._fittingRightBox = false;
+        }
+    }
+
+    _installRightBoxFit() {
+        const rb = Main.panel?._rightBox;
+        if (!rb || this._rightBoxFitAllocId)
+            return;
+        this._fittingRightBox = false;
+        this._rightBoxFitAllocId = rb.connect('notify::allocation', () => {
+            try {
+                this._fitRightBoxToContents();
+            } catch (_e) {}
+        });
+        Main.panel.queue_relayout();
+    }
+
+    _uninstallRightBoxFit() {
+        const rb = Main.panel?._rightBox;
+        if (this._rightBoxFitAllocId) {
+            try {
+                rb?.disconnect(this._rightBoxFitAllocId);
+            } catch (_e) {}
+            this._rightBoxFitAllocId = 0;
+        }
+        this._fittingRightBox = false;
+        Main.panel?.queue_relayout();
     }
 
     _arrangeRightBox() {
