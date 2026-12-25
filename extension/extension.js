@@ -1608,15 +1608,24 @@ export default class TopMenubarExtension extends Extension {
     _rebuildFavoritesMenu(menu) {
         menu.removeAll();
 
-        // 1. Absorbed Go navigation actions when Ammonite Files is focused
-        const back = this._resolve('win.slot.back');
-        const fwd = this._resolve('win.slot.forward');
-        const up = this._resolve('win.slot.up');
-        if (back || fwd || up) {
+        // 1. Absorbed Go navigation actions when Ammonite Files is focused.
+        // 2.2-9 (David, #8): Open Parent is removed. Back/Forward are shown
+        // only when the focused Ammonite Files window is a browser-mode
+        // window: ammonite-shell >= 0.4.18 exports the per-window state
+        // win.ammonite-spatial (true while the window is spatial). In spatial
+        // mode, or with an older ammonite-shell that lacks the state, the rows
+        // and their separator are omitted so there is no double separator
+        // between Recent Documents and Home.
+        const spatial = this._resolve('win.ammonite-spatial');
+        const spatialState = spatial ? spatial.group.get_action_state(spatial.name) : null;
+        const browserMode = spatialState !== null && spatialState.get_boolean() === false;
+        if (browserMode) {
+            const back = this._resolve('win.slot.back');
+            const fwd = this._resolve('win.slot.forward');
+            let added = false;
             for (const [lbl, iconName, resolved] of [
                 ['Back', 'go-previous-symbolic', back],
                 ['Forward', 'go-next-symbolic', fwd],
-                ['Open Parent', 'go-up-symbolic', up],
             ]) {
                 if (!resolved)
                     continue;
@@ -1625,8 +1634,10 @@ export default class TopMenubarExtension extends Extension {
                 });
                 mi.setSensitive(resolved.group.get_action_enabled(resolved.name));
                 menu.addMenuItem(mi);
+                added = true;
             }
-            menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+            if (added)
+                menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         }
 
         const model = this._placesCache;

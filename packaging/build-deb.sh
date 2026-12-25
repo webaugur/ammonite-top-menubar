@@ -15,7 +15,7 @@ UUID=top-menubar@webaugur.com
 SRC="$REPO/extension"
 DAEMON="$REPO/daemon"
 ARCH="$(dpkg --print-architecture)"
-DEBVER="${TOPMENUBAR_DEBVER:-2.2-8}"
+DEBVER="${TOPMENUBAR_DEBVER:-2.2-9}"
 EXTDIR=/usr/share/gnome-shell/extensions/$UUID
 ROOT="${TMPDIR:-/tmp}/$PKG-root"
 
@@ -74,6 +74,11 @@ EOF
 
 cat > "$ROOT/usr/share/doc/$PKG/changelog.Debian" <<EOF
 $PKG ($DEBVER) stable; urgency=medium
+
+  * 2.2-9: top-left Ammonite menu drops Open Parent, and shows Back/Forward
+    only when the focused Ammonite Files window is a browser-mode window
+    (win.ammonite-spatial from ammonite-shell >= 0.4.18 is false). In spatial
+    mode the rows and their separator are omitted (#8).
 
   * 2.2-8: Power menu (and Power Mode / Display Mode) visible again on the
     1366px top panel (#7). GNOME Shell gives the panel right box at most half
