@@ -9,6 +9,7 @@ import Gio from 'gi://Gio';
 import GObject from 'gi://GObject';
 import GLib from 'gi://GLib';
 import St from 'gi://St';
+import Pango from 'gi://Pango';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
@@ -1023,6 +1024,7 @@ export default class TopMenubarExtension extends Extension {
         this._initSystemSettings();
         this._syncLightDarkUi();
         this._hideQuickSettings();
+        this._fixKeyboardIndicator();
         this._enableRightControls();
 
         // Unified top menubar root container at 0px left, 0px top with MENU_BAR a11y role
@@ -1116,6 +1118,7 @@ export default class TopMenubarExtension extends Extension {
         this._teardownSystemSettings();
         Main.uiGroup.remove_style_class_name('ammonite-light-mode');
         this._restoreQuickSettings();
+        this._restoreKeyboardIndicator();
 
         if (this._extStateId) {
             Main.extensionManager.disconnect(this._extStateId);
@@ -1812,6 +1815,59 @@ export default class TopMenubarExtension extends Extension {
             const rightAligned = bx + bw - tw;
             return Math.max(mon.x, Math.min(rightAligned, mon.x + mon.width - tw));
         });
+    }
+
+    // --- 2.2-6: keyboard layout indicator shows its full short name (#5) ---
+    // GNOME Shell 50 St.Labels ellipsize END by default, so their minimum width
+    // collapses to ~1px. With the extra right-side indicators on a 1366px panel,
+    // the right box gets squeezed and the layout label ("en", "fr", "de", "chr")
+    // shrinks to "..". Turning ellipsize off makes the label's minimum width its
+    // full text width, so it is never squeezed. Labels are rebuilt on
+    // sources-changed, so re-apply whenever the container gains a child.
+    _fixKeyboardIndicator() {
+        const kb = Main.panel.statusArea.keyboard;
+        const container = kb?._container;
+        if (!container)
+            return;
+        this._kbContainer = container;
+        this._kbSavedEllipsize = new Map();
+        this._applyKeyboardNoEllipsize();
+        this._kbChildAddedId = container.connect('child-added', () => this._applyKeyboardNoEllipsize());
+    }
+
+    _applyKeyboardNoEllipsize() {
+        if (!this._kbContainer)
+            return;
+        for (const label of this._kbContainer.get_children()) {
+            const ct = label.get_clutter_text?.();
+            if (!ct)
+                continue;
+            if (!this._kbSavedEllipsize.has(label))
+                this._kbSavedEllipsize.set(label, ct.get_ellipsize());
+            ct.set_ellipsize(Pango.EllipsizeMode.NONE);
+        }
+        this._kbContainer.queue_relayout();
+    }
+
+    _restoreKeyboardIndicator() {
+        if (this._kbContainer && this._kbChildAddedId) {
+            try {
+                this._kbContainer.disconnect(this._kbChildAddedId);
+            } catch (_e) {}
+        }
+        this._kbChildAddedId = 0;
+        if (this._kbSavedEllipsize) {
+            for (const [label, mode] of this._kbSavedEllipsize) {
+                try {
+                    label.get_clutter_text?.()?.set_ellipsize(mode);
+                } catch (_e) {}
+            }
+            this._kbSavedEllipsize = null;
+        }
+        try {
+            this._kbContainer?.queue_relayout();
+        } catch (_e) {}
+        this._kbContainer = null;
     }
 
     _hideQuickSettings() {

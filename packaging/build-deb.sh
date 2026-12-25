@@ -15,7 +15,7 @@ UUID=top-menubar@webaugur.com
 SRC="$REPO/extension"
 DAEMON="$REPO/daemon"
 ARCH="$(dpkg --print-architecture)"
-DEBVER="${TOPMENUBAR_DEBVER:-2.2-5}"
+DEBVER="${TOPMENUBAR_DEBVER:-2.2-6}"
 EXTDIR=/usr/share/gnome-shell/extensions/$UUID
 ROOT="${TMPDIR:-/tmp}/$PKG-root"
 
@@ -74,6 +74,12 @@ EOF
 
 cat > "$ROOT/usr/share/doc/$PKG/changelog.Debian" <<EOF
 $PKG ($DEBVER) stable; urgency=medium
+
+  * 2.2-6: keyboard layout switcher in the top bar shows its full short name
+    (en, fr, de, chr) instead of ".." (#5). GNOME Shell 50 St.Labels ellipsize
+    END by default, so the layout label could shrink to the ellipsis when the
+    right panel box was squeezed; the extension now sets ellipsize NONE on the
+    keyboard indicator labels while enabled and restores it on disable.
 
   * 2.2-5: Top bar, panel menus and Ubuntu Dock follow GNOME Light/Dark; gtk-theme paired with color-scheme
   * 2.2-4: Recent Documents is a flyout always at the top of the Ammonite
