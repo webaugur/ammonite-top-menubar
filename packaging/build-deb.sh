@@ -15,7 +15,7 @@ UUID=top-menubar@webaugur.com
 SRC="$REPO/extension"
 DAEMON="$REPO/daemon"
 ARCH="$(dpkg --print-architecture)"
-DEBVER="${TOPMENUBAR_DEBVER:-2.2-10}"
+DEBVER="${TOPMENUBAR_DEBVER:-2.2-11}"
 EXTDIR=/usr/share/gnome-shell/extensions/$UUID
 ROOT="${TMPDIR:-/tmp}/$PKG-root"
 
@@ -74,6 +74,17 @@ EOF
 
 cat > "$ROOT/usr/share/doc/$PKG/changelog.Debian" <<EOF
 $PKG ($DEBVER) stable; urgency=medium
+
+  * 2.2-11: opening a top menubar menu by click no longer crashes gnome-shell
+    (SIGSEGV in clutter_stage_grab, session dropped to login and extensions
+    disabled) (#10). The 2.2-10 hover-switch called menu.open() synchronously
+    from captured-event, which could change the modal menu grab while the
+    button press still held its implicit grab; mutter then ran
+    cleanup_implicit_grab() on a sprite whose implicit_grab_actor was already
+    NULL. The switch now runs from a GLib idle after the event is delivered and
+    never while a pointer button is held. The hit test is half-open so the
+    shared edge pixel between the Ammonite and Applications buttons belongs to
+    one button only, and disposed panel buttons are skipped.
 
   * 2.2-10: switching from the top-left Ammonite menu to Applications by hover
     is instant again; menus switch by pointer position instead of relying only

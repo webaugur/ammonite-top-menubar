@@ -1256,31 +1256,80 @@ export default class TopMenubarExtension extends Extension {
     _switchMenubarMenuUnderPointer() {
         if (this._switchingMenubar)
             return;
-        const buttons = this._menubarButtons();
-        const openBtn = buttons.find(b => b.menu?.isOpen);
+        // Never open/close menus while a pointer button is held: the press owns
+        // an implicit grab, and changing the modal menu grab while it is being
+        // cancelled makes mutter's cleanup_implicit_grab() run on a sprite whose
+        // implicit_grab_actor is already NULL (SIGSEGV in clutter_stage_grab).
+        const [, , mods] = global.get_pointer();
+        if (mods & (Clutter.ModifierType.BUTTON1_MASK | Clutter.ModifierType.BUTTON2_MASK |
+                    Clutter.ModifierType.BUTTON3_MASK))
+            return;
+        const buttons = [];
+        for (const b of this._menubarButtons()) {
+            try {
+                if (b.menu)
+                    buttons.push(b);
+            } catch (_e) {
+                // disposed panel button (app menus are rebuilt)
+            }
+        }
+        let openBtn = null;
+        for (const b of buttons) {
+            try {
+                if (b.menu.isOpen) {
+                    openBtn = b;
+                    break;
+                }
+            } catch (_e) {}
+        }
         if (!openBtn)
             return;
         const [px, py] = global.get_pointer();
         for (const b of buttons) {
-            if (b === openBtn || !b.mapped || !b.menu || b.menu.isOpen)
+            if (b === openBtn)
                 continue;
-            if (!rectContains(stageRect(b), px, py))
-                continue;
-            this._switchingMenubar = true;
             try {
-                openBtn.menu._tmFlyouts?.closeAll();
-                b.menu.open();
-            } finally {
-                this._switchingMenubar = false;
-            }
+                if (!b.mapped || b.menu.isOpen)
+                    continue;
+                // Half-open rectangle: adjacent buttons share an edge pixel, and an
+                // inclusive test made that pixel belong to both, so the two menus
+                // flipped back and forth while the pointer sat on the boundary.
+                const r = stageRect(b);
+                if (!(r && px >= r.x1 && px < r.x2 && py >= r.y1 && py < r.y2))
+                    continue;
+                this._switchingMenubar = true;
+                try {
+                    openBtn.menu._tmFlyouts?.closeAll();
+                    b.menu.open();
+                } finally {
+                    this._switchingMenubar = false;
+                }
+            } catch (_e) {}
             return;
         }
+    }
+
+    // Run the switch after the current event has been fully delivered, never
+    // from inside captured-event while mutter is activating/cancelling grabs.
+    _queueMenubarHoverSwitch() {
+        if (this._menubarHoverIdle || !this._menubarHoverSwitchId)
+            return;
+        this._menubarHoverIdle = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            this._menubarHoverIdle = 0;
+            if (this._menubarHoverSwitchId) {
+                try {
+                    this._switchMenubarMenuUnderPointer();
+                } catch (_e) {}
+            }
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     _installMenubarHoverSwitch() {
         if (this._menubarHoverSwitchId)
             return;
         this._switchingMenubar = false;
+        this._menubarHoverIdle = 0;
         // Stage captured-events do not reach listeners reliably while a menu
         // holds the modal grab, so listen on each top-level menu actor too
         // (flyout actors are children of it, so their events pass there).
@@ -1294,7 +1343,7 @@ export default class TopMenubarExtension extends Extension {
         if (t === Clutter.EventType.MOTION || t === Clutter.EventType.ENTER ||
             t === Clutter.EventType.LEAVE) {
             try {
-                this._switchMenubarMenuUnderPointer();
+                this._queueMenubarHoverSwitch();
             } catch (_e) {}
         }
         return Clutter.EVENT_PROPAGATE;
@@ -1325,6 +1374,12 @@ export default class TopMenubarExtension extends Extension {
                 global.stage.disconnect(this._menubarHoverSwitchId);
             } catch (_e) {}
             this._menubarHoverSwitchId = 0;
+        }
+        if (this._menubarHoverIdle) {
+            try {
+                GLib.source_remove(this._menubarHoverIdle);
+            } catch (_e) {}
+            this._menubarHoverIdle = 0;
         }
         for (const [actor, id] of this._menubarHoverActors ?? []) {
             try {
