@@ -2269,6 +2269,31 @@ export default class TopMenubarExtension extends Extension {
         );
     }
 
+    _callDaemonJsonArgs(method, sig, args, onDone = null) {
+        if (!this._daemonProxy)
+            return;
+        this._daemonProxy.call(
+            method,
+            sig ? new GLib.Variant(sig, args) : null,
+            Gio.DBusCallFlags.NONE,
+            10000,
+            null,
+            (proxy, res) => {
+                try {
+                    const out = proxy.call_finish(res);
+                    const [jsonStr] = out.deep_unpack();
+                    const parsed = JSON.parse(jsonStr);
+                    if (onDone && this._menubarBox)
+                        onDone(parsed);
+                } catch (e) {
+                    console.warn('top-menubar: ' + method + ' error: ' + e.message);
+                    if (onDone && this._menubarBox)
+                        onDone(null);
+                }
+            }
+        );
+    }
+
     _launchSettings(panel = '') {
         try {
             const argv = panel ? ['gnome-control-center', panel] : ['gnome-control-center'];
@@ -3351,6 +3376,53 @@ export default class TopMenubarExtension extends Extension {
             this._dndSwitchItem.setToggleState(this._isDndEnabled());
     }
 
+    _populateWakeSubmenu(wakeSub) {
+        if (!wakeSub || !wakeSub.menu)
+            return;
+        wakeSub.menu.removeAll();
+        const hosts = this._wakeHostsCache;
+        if (hosts === null || hosts === undefined) {
+            const loading = new PopupMenu.PopupMenuItem('Loading local hosts…');
+            loading.setSensitive(false);
+            wakeSub.menu.addMenuItem(loading);
+            return;
+        }
+        if (hosts.length === 0) {
+            const empty = new PopupMenu.PopupMenuItem('No local SSH hosts');
+            empty.setSensitive(false);
+            wakeSub.menu.addMenuItem(empty);
+            return;
+        }
+        for (const h of hosts) {
+            if (h.mac) {
+                const label = h.ip ? (h.name + ' (' + h.ip + ')') : h.name;
+                const mi = this._makeIconMenuItem(
+                    label,
+                    'network-wired-symbolic',
+                    'computer-symbolic',
+                    () => {
+                        this._callDaemonJsonArgs('WakeHost', '(s)', [h.id], res => {
+                            if (res && res.ok)
+                                Main.notify('Wake-on-LAN', res.message || ('Wake packets sent to ' + h.name));
+                            else
+                                Main.notifyError('Wake-on-LAN', (res && res.message) || ('Failed to wake ' + h.name));
+                        });
+                    }
+                );
+                wakeSub.menu.addMenuItem(mi);
+            } else {
+                const mi = this._makeIconMenuItem(
+                    h.name + ' (MAC unknown)',
+                    'network-wired-offline-symbolic',
+                    'network-wired-symbolic',
+                    () => {}
+                );
+                mi.setSensitive(false);
+                wakeSub.menu.addMenuItem(mi);
+            }
+        }
+    }
+
     _enablePowerButton() {
         if (this._powerBtn)
             return;
@@ -3365,9 +3437,13 @@ export default class TopMenubarExtension extends Extension {
         }));
 
         btn.menu.actor.add_style_class_name('top-menubar-power-menu');
+        ensureFlyoutController(btn.menu);
+        this._wakeHostsCache = this._wakeHostsCache ?? null;
+        this._wakeSubItem = null;
         const rebuild = () => {
             btn.menu.removeAll();
             this._dndSwitchItem = null;
+            this._wakeSubItem = null;
             const actions = SystemActions.getDefault();
 
             btn.menu.addMenuItem(this._makeIconMenuItem(
@@ -3411,6 +3487,12 @@ export default class TopMenubarExtension extends Extension {
 
             btn.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
+            const wakeSub = new FlyoutSubMenuItem('Wake', true);
+            wakeSub.icon.icon_name = 'network-wired-symbolic';
+            this._populateWakeSubmenu(wakeSub);
+            btn.menu.addMenuItem(wakeSub);
+            this._wakeSubItem = wakeSub;
+
             btn.menu.addMenuItem(this._makeIconMenuItem(
                 'Suspend',
                 'media-playback-pause-symbolic',
@@ -3439,11 +3521,18 @@ export default class TopMenubarExtension extends Extension {
                 'system-shutdown-symbolic',
                 () => actions.activatePowerOff()
             ));
+            bindFlyoutSiblingHover(btn.menu);
         };
 
         btn.menu.connect('open-state-changed', (_m, open) => {
-            if (open)
+            if (open) {
                 rebuild();
+                this._callDaemonJson('GetWakeHosts', hosts => {
+                    this._wakeHostsCache = Array.isArray(hosts) ? hosts : [];
+                    if (btn.menu.isOpen && this._wakeSubItem)
+                        this._populateWakeSubmenu(this._wakeSubItem);
+                });
+            }
         });
         rebuild();
         this._pinEdge(btn.menu, btn, 'right');

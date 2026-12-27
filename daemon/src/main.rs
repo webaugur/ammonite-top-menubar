@@ -5,6 +5,7 @@
 mod apps;
 mod places;
 mod system;
+mod wake;
 
 use std::collections::HashMap;
 use std::env;
@@ -288,6 +289,18 @@ impl MenubarBackend {
     #[zbus(signal)]
     async fn places_changed(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
 
+    async fn get_wake_hosts(&self) -> zbus::fdo::Result<String> {
+        let hosts = tokio::task::spawn_blocking(wake::get_wake_hosts)
+            .await
+            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        serde_json::to_string(&hosts).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn wake_host(&self, host_id: String) -> zbus::fdo::Result<String> {
+        let res = wake::wake_host_by_id(&host_id).await;
+        serde_json::to_string(&res).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
+    }
+
     #[zbus(signal)]
     async fn system_state_changed(emitter: &SignalEmitter<'_>, subsystem: &str) -> zbus::Result<()>;
 }
@@ -374,6 +387,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
+        }
+    });
+
+    // Learn and persist LAN MAC addresses at startup and periodically while hosts are awake.
+    tokio::spawn(async move {
+        let _ = tokio::task::spawn_blocking(wake::refresh_wake_cache).await;
+        let mut wake_tick = tokio::time::interval(Duration::from_secs(60));
+        wake_tick.tick().await;
+        loop {
+            wake_tick.tick().await;
+            let _ = tokio::task::spawn_blocking(wake::refresh_wake_cache).await;
         }
     });
 

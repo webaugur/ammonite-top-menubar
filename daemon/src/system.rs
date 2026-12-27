@@ -161,6 +161,17 @@ fn val_u8(map: &HashMap<String, OwnedValue>, key: &str) -> Option<u8> {
     map.get(key).and_then(|v| u8::try_from(v).ok())
 }
 
+pub fn has_bluetooth_hardware_in(dir: &std::path::Path) -> bool {
+    let Ok(mut entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.any(|e| e.is_ok())
+}
+
+pub fn has_bluetooth_hardware() -> bool {
+    has_bluetooth_hardware_in(std::path::Path::new("/sys/class/bluetooth"))
+}
+
 pub async fn get_bluetooth_state() -> BluetoothState {
     let empty = BluetoothState {
         available: false,
@@ -168,6 +179,9 @@ pub async fn get_bluetooth_state() -> BluetoothState {
         adapter_path: String::new(),
         devices: Vec::new(),
     };
+    if !has_bluetooth_hardware() {
+        return empty;
+    }
     let Ok(conn) = Connection::system().await else {
         return empty;
     };
@@ -305,7 +319,7 @@ pub async fn set_bluetooth_powered(powered: bool) -> bool {
 }
 
 pub async fn connect_bluetooth_device(device_path: &str, connect: bool) -> bool {
-    if !device_path.starts_with("/org/bluez/") {
+    if !has_bluetooth_hardware() || !device_path.starts_with("/org/bluez/") {
         return false;
     }
     let Ok(conn) = Connection::system().await else {
@@ -1030,5 +1044,19 @@ mod tests {
         assert!(!is_virtual_noise_iface("wlan0", 2));
         assert!(!is_virtual_noise_iface("ztqtiwvfuj", 16));
     }
-}
 
+    #[test]
+    fn bluetooth_hardware_check_handles_missing_empty_and_present() {
+        let base = std::env::temp_dir().join(format!(
+            "ammonite-bt-hw-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(!has_bluetooth_hardware_in(&base));
+        std::fs::create_dir_all(&base).unwrap();
+        assert!(!has_bluetooth_hardware_in(&base));
+        std::fs::create_dir_all(base.join("hci0")).unwrap();
+        assert!(has_bluetooth_hardware_in(&base));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

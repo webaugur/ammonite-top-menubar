@@ -15,7 +15,7 @@ UUID=top-menubar@webaugur.com
 SRC="$REPO/extension"
 DAEMON="$REPO/daemon"
 ARCH="$(dpkg --print-architecture)"
-DEBVER="${TOPMENUBAR_DEBVER:-2.2-11}"
+DEBVER="${TOPMENUBAR_DEBVER:-2.2-12}"
 EXTDIR=/usr/share/gnome-shell/extensions/$UUID
 ROOT="${TMPDIR:-/tmp}/$PKG-root"
 
@@ -74,6 +74,15 @@ EOF
 
 cat > "$ROOT/usr/share/doc/$PKG/changelog.Debian" <<EOF
 $PKG ($DEBVER) stable; urgency=medium
+
+  * 2.2-12: stop D-Bus activating org.bluez on machines without Bluetooth
+    hardware (webaugur/ammonite-top-menubar#11) by checking /sys/class/bluetooth
+    for adapters before calling BlueZ; machines with Bluetooth (or USB adapters
+    plugged in later) keep working normally. Also add a Wake cascading flyout
+    submenu inside the Power menu listing local LAN hosts from ~/.ssh/config,
+    with automatic persistent MAC learning from ip neigh into
+    ~/.local/state/ammonite/wake-hosts.json and non-blocking 5-packet UDP
+    port 9 Wake-on-LAN broadcasts.
 
   * 2.2-11: opening a top menubar menu by click no longer crashes gnome-shell
     (SIGSEGV in clutter_stage_grab, session dropped to login and extensions
