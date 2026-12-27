@@ -15,7 +15,7 @@ UUID=top-menubar@webaugur.com
 SRC="$REPO/extension"
 DAEMON="$REPO/daemon"
 ARCH="$(dpkg --print-architecture)"
-DEBVER="${TOPMENUBAR_DEBVER:-2.2-12}"
+DEBVER="${TOPMENUBAR_DEBVER:-2.2-13}"
 EXTDIR=/usr/share/gnome-shell/extensions/$UUID
 ROOT="${TMPDIR:-/tmp}/$PKG-root"
 
@@ -43,6 +43,9 @@ install -m 644 "$SRC/metadata.json" "$SRC/extension.js" "$SRC/stylesheet.css" "$
 install -m 755 "$BIN" "$ROOT/usr/bin/ammonite-menubar-daemon"
 install -m 644 "$DAEMON/data/com.webaugur.AmmoniteMenubar.service" "$ROOT/usr/share/dbus-1/services/"
 install -m 644 "$DAEMON/data/ammonite-menubar-daemon.service" "$ROOT/usr/lib/systemd/user/"
+# Start the backend for every user at graphical login, without calling systemctl.
+mkdir -p "$ROOT/usr/lib/systemd/user/graphical-session.target.wants"
+ln -s ../ammonite-menubar-daemon.service "$ROOT/usr/lib/systemd/user/graphical-session.target.wants/ammonite-menubar-daemon.service"
 
 cat > "$ROOT/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
@@ -74,6 +77,14 @@ EOF
 
 cat > "$ROOT/usr/share/doc/$PKG/changelog.Debian" <<EOF
 $PKG ($DEBVER) stable; urgency=medium
+
+  * 2.2-13: enable ammonite-menubar-daemon by default for every graphical
+    session with a packaged graphical-session.target.wants symlink. D-Bus
+    activation remains available.
+
+ -- David L Norris <dave@webaugur.com>  $(date -R)
+
+$PKG (2.2-12) stable; urgency=medium
 
   * 2.2-12: stop D-Bus activating org.bluez on machines without Bluetooth
     hardware (webaugur/ammonite-top-menubar#11) by checking /sys/class/bluetooth
