@@ -4,6 +4,7 @@
 // and sends multiple UDP port 9 magic packets without blocking the caller.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use crate::mac_config;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
@@ -24,6 +25,8 @@ pub struct WakeHost {
     pub mac: Option<String>,
     pub broadcast: Option<String>,
     pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -37,7 +40,7 @@ pub struct WakeResult {
     pub message: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 struct PersistedEntry {
     mac: String,
     #[serde(default)]
@@ -73,9 +76,7 @@ struct RawSshBlock {
 
 pub fn is_private_ipv4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
-    o[0] == 10
-        || (o[0] == 172 && (16..=31).contains(&o[1]))
-        || (o[0] == 192 && o[1] == 168)
+    o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168)
 }
 
 fn expand_tilde(path_str: &str, home: &Path) -> PathBuf {
@@ -107,7 +108,9 @@ fn split_ssh_directive(line: &str) -> Option<(String, Vec<String>)> {
     for ch in trimmed.chars() {
         if ch == '"' {
             in_quotes = !in_quotes;
-        } else if !in_quotes && (ch.is_whitespace() || (ch == '=' && !first_eq_split && parts.is_empty())) {
+        } else if !in_quotes
+            && (ch.is_whitespace() || (ch == '=' && !first_eq_split && parts.is_empty()))
+        {
             if ch == '=' {
                 first_eq_split = true;
             }
@@ -360,11 +363,12 @@ pub fn broadcast_for_ip(ip: Ipv4Addr, ifaces: &[LocalIface]) -> Ipv4Addr {
 fn choose_display_name(aliases: &[String]) -> String {
     let clean: Vec<&String> = aliases
         .iter()
-        .filter(|a| {
-            a.parse::<Ipv4Addr>().is_err() && !a.to_ascii_lowercase().ends_with(".local")
-        })
+        .filter(|a| a.parse::<Ipv4Addr>().is_err() && !a.to_ascii_lowercase().ends_with(".local"))
         .collect();
-    if let Some(cap) = clean.iter().find(|a| a.chars().any(|c| c.is_ascii_uppercase())) {
+    if let Some(cap) = clean
+        .iter()
+        .find(|a| a.chars().any(|c| c.is_ascii_uppercase()))
+    {
         return (*cap).clone();
     }
     if let Some(first) = clean.first() {
@@ -415,7 +419,10 @@ fn save_persisted(path: &Path, state: &PersistedState) {
 }
 
 fn query_live_ifaces() -> Vec<LocalIface> {
-    let Ok(out) = Command::new("ip").args(["-4", "-o", "addr", "show"]).output() else {
+    let Ok(out) = Command::new("ip")
+        .args(["-4", "-o", "addr", "show"])
+        .output()
+    else {
         return Vec::new();
     };
     if !out.status.success() {
@@ -542,52 +549,79 @@ pub fn discover_wake_hosts_with(
         let name = choose_display_name(&blk.aliases);
         let ip_str = resolved_ip.map(|ip| ip.to_string());
 
-        let mut mac: Option<String> = None;
-        let mut broadcast: Option<String> = resolved_ip.map(|ip| broadcast_for_ip(ip, ifaces).to_string());
+        let config_blocks = mac_config::read_blocks(ssh_config_path, home);
+        let matching: Vec<&mac_config::ConfigBlock> = config_blocks
+            .iter()
+            .filter(|b| b.aliases == blk.aliases)
+            .collect();
+        let configured = matching.iter().find_map(|b| b.mac.clone());
 
-        if let Some(ip) = resolved_ip {
-            if let Some((live_mac, live_iface)) = neighbors.get(&ip) {
-                mac = Some(live_mac.clone());
-                let brd = broadcast_for_ip(ip, ifaces).to_string();
-                broadcast = Some(brd.clone());
-                let entry = PersistedEntry {
-                    mac: live_mac.clone(),
-                    ip: Some(ip.to_string()),
-                    broadcast: Some(brd),
-                    iface: if live_iface.is_empty() {
-                        None
-                    } else {
-                        Some(live_iface.clone())
-                    },
-                };
-                let changed_id = persisted
-                    .by_id
-                    .get(&id)
-                    .map(|e| e.mac != entry.mac || e.broadcast != entry.broadcast || e.ip != entry.ip)
-                    .unwrap_or(true);
-                let changed_ip = persisted
-                    .by_ip
-                    .get(&ip.to_string())
-                    .map(|e| e.mac != entry.mac || e.broadcast != entry.broadcast)
-                    .unwrap_or(true);
-                if changed_id || changed_ip {
-                    persisted.by_id.insert(id.clone(), entry.clone());
-                    persisted.by_ip.insert(ip.to_string(), entry);
-                    dirty = true;
-                }
+        let mut names = vec![id.clone()];
+        names.extend(blk.aliases.iter().map(|a| a.to_ascii_lowercase()));
+        if let Some(h) = &blk.hostname {
+            names.push(h.clone());
+        }
+        if let Some(ip) = &ip_str {
+            names.push(ip.clone());
+        }
+        let legacy = mac_config::legacy_mac(state_path, &names);
+        let live = resolved_ip.and_then(|ip| neighbors.get(&ip));
+
+        let mut broadcast: Option<String> =
+            resolved_ip.map(|ip| broadcast_for_ip(ip, ifaces).to_string());
+        if broadcast.is_none() {
+            broadcast = legacy.as_ref().and_then(|l| l.1.clone());
+        }
+
+        let mac = configured
+            .clone()
+            .or_else(|| legacy.as_ref().map(|l| l.0.clone()))
+            .or_else(|| live.map(|l| l.0.clone()));
+        let mut warning = None;
+        if let (Some(stored), Some((live_mac, _))) = (&mac, live) {
+            if stored != live_mac {
+                let msg = format!(
+                    "Hardware changed for {}: stored MAC {}, current MAC {}. Using the stored MAC; update it in SSH Keys if the change is expected.",
+                    name, stored, live_mac
+                );
+                eprintln!("ammonite-menubar: {msg}");
+                warning = Some(msg);
             }
         }
 
-        if mac.is_none() {
-            let saved = persisted
-                .by_id
-                .get(&id)
-                .or_else(|| ip_str.as_ref().and_then(|s| persisted.by_ip.get(s)));
-            if let Some(s) = saved {
-                if let Some(norm) = normalize_mac(&s.mac) {
-                    mac = Some(norm);
-                    if broadcast.is_none() {
-                        broadcast = s.broadcast.clone();
+        if let Some(m) = mac.clone() {
+            if configured.is_none() {
+                if let Some(b) = matching.first() {
+                    if let Err(e) = mac_config::write_mac(ssh_config_path, home, b, &m, None) {
+                        eprintln!("ammonite-menubar: {e}");
+                        warning.get_or_insert(e);
+                    }
+                }
+            }
+            // Keep the legacy cache consistent; never replace a recorded MAC
+            // with a different live MAC without approval.
+            if warning.is_none() {
+                let live_iface = live.map(|l| l.1.clone()).unwrap_or_default();
+                let entry = PersistedEntry {
+                    mac: m.clone(),
+                    ip: ip_str
+                        .clone()
+                        .or_else(|| persisted.by_id.get(&id).and_then(|e| e.ip.clone())),
+                    broadcast: broadcast.clone(),
+                    iface: if live_iface.is_empty() {
+                        persisted.by_id.get(&id).and_then(|e| e.iface.clone())
+                    } else {
+                        Some(live_iface)
+                    },
+                };
+                if persisted.by_id.get(&id) != Some(&entry) {
+                    persisted.by_id.insert(id.clone(), entry.clone());
+                    dirty = true;
+                }
+                if let Some(ip) = &ip_str {
+                    if persisted.by_ip.get(ip) != Some(&entry) {
+                        persisted.by_ip.insert(ip.clone(), entry);
+                        dirty = true;
                     }
                 }
             }
@@ -600,6 +634,7 @@ pub fn discover_wake_hosts_with(
             mac,
             broadcast,
             aliases: blk.aliases,
+            warning,
         });
     }
 
@@ -726,9 +761,12 @@ pub async fn wake_host_by_id(host_id: &str) -> WakeResult {
             broadcast: Some(broadcast.clone()),
             packets,
             dry_run: true,
-            message: format!(
-                "[dry-run] Would send {packets} wake packets to {} ({mac}) via {broadcast}:9",
-                host.name
+            message: with_warning(
+                format!(
+                    "[dry-run] Would send {packets} wake packets to {} ({mac}) via {broadcast}:9",
+                    host.name
+                ),
+                &host.warning,
             ),
         };
     }
@@ -753,10 +791,20 @@ pub async fn wake_host_by_id(host_id: &str) -> WakeResult {
         broadcast: Some(broadcast.clone()),
         packets,
         dry_run: false,
-        message: format!(
-            "Sent {packets} wake packets to {} ({mac}) via {broadcast}",
-            host.name
+        message: with_warning(
+            format!(
+                "Sent {packets} wake packets to {} ({mac}) via {broadcast}",
+                host.name
+            ),
+            &host.warning,
         ),
+    }
+}
+
+fn with_warning(message: String, warning: &Option<String>) -> String {
+    match warning {
+        Some(w) => format!("{message} Warning: {w}"),
+        None => message,
     }
 }
 
@@ -882,6 +930,101 @@ Host github.com
         )
         .is_ok());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ssh_config_mac_is_learned_migrated_and_not_overwritten() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("config-mac");
+        let ssh_dir = dir.join(".ssh");
+        fs::create_dir_all(&ssh_dir).unwrap();
+        let cfg = ssh_dir.join("config");
+        let original = "# personal config\r\nHost *\r\n    IdentitiesOnly yes\r\n\r\nHost thumper thumper.local\r\n    HostName 10.0.0.30\r\n    User user\r\n\r\nHost clock\r\n  HostName 10.0.0.186\r\n\r\nHost fixed\r\n  # ammonite-mac 02:00:00:00:00:03\r\n  HostName 10.0.0.40\r\n";
+        fs::write(&cfg, original).unwrap();
+        fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600)).unwrap();
+        let state = dir.join("wake-hosts.json");
+        fs::write(
+            &state,
+            r#"{"by_id":{"thumper":{"mac":"F8:B1:56:CC:79:14","ip":"10.0.0.30","broadcast":"10.0.0.255"}},"by_ip":{}}"#,
+        )
+        .unwrap();
+        let neigh = parse_ip_neigh_output(
+            "10.0.0.186 dev enp0s25 lladdr b8:27:eb:5e:6c:5a REACHABLE\n10.0.0.40 dev enp0s25 lladdr 02:00:00:00:00:99 REACHABLE\n",
+        );
+        let run = |n: &HashMap<Ipv4Addr, (String, String)>| {
+            discover_wake_hosts_with(&cfg, &dir, "", "other", &[], n, &state)
+        };
+        let hosts = run(&neigh);
+        assert_eq!(hosts[0].mac.as_deref(), Some("f8:b1:56:cc:79:14"));
+        assert_eq!(hosts[1].mac.as_deref(), Some("b8:27:eb:5e:6c:5a"));
+        assert_eq!(hosts[2].mac.as_deref(), Some("02:00:00:00:00:03"));
+        assert!(hosts[2]
+            .warning
+            .as_deref()
+            .unwrap()
+            .contains("02:00:00:00:00:99"));
+
+        let expected = original
+            .replace(
+                "Host thumper thumper.local\r\n",
+                "Host thumper thumper.local\r\n    # ammonite-mac f8:b1:56:cc:79:14\r\n",
+            )
+            .replace(
+                "Host clock\r\n",
+                "Host clock\r\n  # ammonite-mac b8:27:eb:5e:6c:5a\r\n",
+            );
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), expected);
+        assert_eq!(
+            fs::metadata(&cfg).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let changed =
+            parse_ip_neigh_output("10.0.0.30 dev enp0s25 lladdr 02:00:00:00:00:77 REACHABLE\n");
+        let hosts = run(&changed);
+        assert_eq!(hosts[0].mac.as_deref(), Some("f8:b1:56:cc:79:14"));
+        assert!(hosts[0].warning.is_some());
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), expected);
+
+        // SSH config remains authoritative even if the legacy cache is removed.
+        fs::remove_file(&state).unwrap();
+        let hosts = run(&HashMap::new());
+        assert_eq!(hosts[0].mac.as_deref(), Some("f8:b1:56:cc:79:14"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mac_comments_in_included_configs_are_maintained() {
+        let dir = temp_dir("config-include");
+        let ssh_dir = dir.join(".ssh");
+        fs::create_dir_all(ssh_dir.join("conf.d")).unwrap();
+        let cfg = ssh_dir.join("config");
+        fs::write(&cfg, "Include conf.d/*\n").unwrap();
+        let inc = ssh_dir.join("conf.d/lan");
+        fs::write(&inc, "Host lan\n  HostName 10.0.0.50").unwrap();
+        let neigh = parse_ip_neigh_output("10.0.0.50 dev enp0s25 lladdr 02:00:00:00:00:50 STALE");
+        let state = dir.join("state.json");
+        let hosts = discover_wake_hosts_with(&cfg, &dir, "", "other", &[], &neigh, &state);
+        assert_eq!(hosts[0].mac.as_deref(), Some("02:00:00:00:00:50"));
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), "Include conf.d/*\n");
+        assert_eq!(
+            fs::read_to_string(&inc).unwrap(),
+            "Host lan\n  # ammonite-mac 02:00:00:00:00:50\n  HostName 10.0.0.50"
+        );
+        let b = mac_config::read_blocks(&cfg, &dir).remove(0);
+        assert!(mac_config::write_mac(&cfg, &dir, &b, "02:00:00:00:00:51", None).is_err());
+        mac_config::write_mac(
+            &cfg,
+            &dir,
+            &b,
+            "02:00:00:00:00:51",
+            Some("02:00:00:00:00:50"),
+        )
+        .unwrap();
+        assert!(fs::read_to_string(&inc)
+            .unwrap()
+            .contains("02:00:00:00:00:51"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -3395,7 +3395,7 @@ export default class TopMenubarExtension extends Extension {
         }
         for (const h of hosts) {
             if (h.mac) {
-                const label = h.ip ? (h.name + ' (' + h.ip + ')') : h.name;
+                const label = (h.ip ? (h.name + ' (' + h.ip + ')') : h.name) + (h.warning ? ' — hardware changed' : '');
                 const mi = this._makeIconMenuItem(
                     label,
                     'network-wired-symbolic',

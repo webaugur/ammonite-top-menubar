@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 mod apps;
+mod mac_config;
 mod places;
 mod system;
 mod wake;

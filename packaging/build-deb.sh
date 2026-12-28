@@ -15,7 +15,7 @@ UUID=top-menubar@webaugur.com
 SRC="$REPO/extension"
 DAEMON="$REPO/daemon"
 ARCH="$(dpkg --print-architecture)"
-DEBVER="${TOPMENUBAR_DEBVER:-2.2-13}"
+DEBVER="${TOPMENUBAR_DEBVER:-2.2-14}"
 EXTDIR=/usr/share/gnome-shell/extensions/$UUID
 ROOT="${TMPDIR:-/tmp}/$PKG-root"
 
@@ -77,6 +77,14 @@ EOF
 
 cat > "$ROOT/usr/share/doc/$PKG/changelog.Debian" <<EOF
 $PKG ($DEBVER) stable; urgency=medium
+
+  * 2.2-14: read and maintain Wake-on-LAN MAC addresses in ~/.ssh/config
+    (# ammonite-mac), migrating previously learned addresses and reporting
+    hardware changes without overwriting stored addresses.
+
+ -- David L Norris <dave@webaugur.com>  $(date -R)
+
+$PKG (2.2-13) stable; urgency=medium
 
   * 2.2-13: enable ammonite-menubar-daemon by default for every graphical
     session with a packaged graphical-session.target.wants symlink. D-Bus
