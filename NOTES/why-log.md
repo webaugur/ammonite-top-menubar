@@ -20,3 +20,5 @@
 
 - 2026-12-28 (Indiana): 2.2-14 stores Wake-on-LAN MAC addresses as # ammonite-mac comments in ~/.ssh/config, shared with ammonite-ssh-config. wake-hosts.json remains a fallback and migration source. A different live MAC is reported and the stored MAC is retained until the user approves a change.
 - 2026-12-28 (Indiana): Support wildcard Include paths in the Wake menu, matching ammonite-ssh-config, after the included-config test showed the Wake menu ignored them.
+
+- 2026-12-28 — Published and verified ammonite-ssh-config 0.3.0-1 (9ca9de8), ammonite-top-menubar 2.2-14 (3727338), and ammonite-desktop 0.4.38-1 (a48b978cd) in APT gh-pages commit e6bbbde5c. All 141 previous .debs preserved (144 total). Live HTTP 200, SHA-256, and GPG checks passed. 21 menubar tests and 13 SSH app tests passed; isolated GUI showed MAC addresses and the optional MAC field. No local installation and no ISO rebuild.
