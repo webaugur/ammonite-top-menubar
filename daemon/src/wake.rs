@@ -158,8 +158,28 @@ fn parse_ssh_config_recursive(
                 for pat in args {
                     let p = expand_tilde(&pat, home);
                     let resolved = if p.is_absolute() { p } else { ssh_dir.join(p) };
-                    if resolved.is_file() {
-                        parse_ssh_config_recursive(&resolved, home, ssh_dir, depth + 1, out);
+                    let name = resolved
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let files = if name.contains('*') || name.contains('?') {
+                        let parent = resolved.parent().unwrap_or(ssh_dir);
+                        let mut files: Vec<PathBuf> = fs::read_dir(parent)
+                            .into_iter()
+                            .flatten()
+                            .flatten()
+                            .filter(|e| mac_config::wild(&name, &e.file_name().to_string_lossy()))
+                            .map(|e| e.path())
+                            .collect();
+                        files.sort();
+                        files
+                    } else {
+                        vec![resolved]
+                    };
+                    for resolved in files {
+                        if resolved.is_file() {
+                            parse_ssh_config_recursive(&resolved, home, ssh_dir, depth + 1, out);
+                        }
                     }
                 }
             }

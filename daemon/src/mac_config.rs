@@ -89,7 +89,7 @@ fn directive(line: &str) -> Option<(String, Vec<String>)> {
     Some((key, args))
 }
 
-fn wild(pattern: &str, s: &str) -> bool {
+pub fn wild(pattern: &str, s: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let s: Vec<char> = s.chars().collect();
     let (mut i, mut j) = (0, 0);

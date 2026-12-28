@@ -19,3 +19,4 @@
 - 2026-12-27 (Indiana): 2.2-13 ships /usr/lib/systemd/user/graphical-session.target.wants/ammonite-menubar-daemon.service because David asked for all menubar features to be enabled by default on the Live ISO. The daemon previously started automatically through D-Bus, but its systemd unit was not enabled. All features within the extension were already unconditional. The reverted login-fade hack remains removed.
 
 - 2026-12-28 (Indiana): 2.2-14 stores Wake-on-LAN MAC addresses as # ammonite-mac comments in ~/.ssh/config, shared with ammonite-ssh-config. wake-hosts.json remains a fallback and migration source. A different live MAC is reported and the stored MAC is retained until the user approves a change.
+- 2026-12-28 (Indiana): Support wildcard Include paths in the Wake menu, matching ammonite-ssh-config, after the included-config test showed the Wake menu ignored them.
